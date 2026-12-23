@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package envoy.service.auth.v3;
+
+message CheckRequest {
+  AttributeContext attributes = 1;
+}
+
+message CheckResponse {
+  RpcStatus status = 1;
+  DeniedHttpResponse denied_response = 2;
+  OkHttpResponse ok_response = 3;
+}
+
+// Wire-compatible with google.rpc.Status.
+message RpcStatus {
+  int32 code = 1;
+  string message = 2;
+}
+
+message AttributeContext {
+  message Request {
+    message HttpRequest {
+      string id = 1;
+      string method = 2;
+      map<string, string> headers = 3;
+      string path = 4;
+      string host = 5;
+    }
+    HttpRequest http = 2;
+  }
+  Request request = 4;
+}
+
+// Wire-compatible with envoy.type.v3.HttpStatus.
+message HttpStatus {
+  int32 code = 1;
+}
+
+message DeniedHttpResponse {
+  HttpStatus status = 1;
+  string body = 3;
+}
+
+message OkHttpResponse {
+}
+
+service Authorization {
+  rpc Check(CheckRequest) returns (CheckResponse);
+}

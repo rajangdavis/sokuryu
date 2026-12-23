@@ -1,0 +1,252 @@
+fragment dsl: :shared do
+  # Entrypoint discovery, compose-aware checking, Cargo building, and serving.
+
+  helper :cmd_probe_entry, args: [:string, :string], returns: :"string?" do |root, app_override|
+    ov = app_override.strip
+    if !ov.empty?
+      return ov if Fs.is_file?(ov)
+      cand = Path.join(root, ov)
+      return cand if Fs.is_file?(cand)
+      return nil
+    end
+    comp = Path.join(root, "compose.rbst")
+    nested = Path.join(Path.join(root, "config"), "application.rbst")
+    direct = Path.join(root, "application.rbst")
+    if Fs.is_file?(comp)
+      comp
+    elsif Fs.is_file?(nested)
+      nested
+    elsif Fs.is_file?(direct)
+      direct
+    else
+      nil
+    end
+  end
+
+  helper :cmd_find_entry, args: [:string, :string], returns: :string do |root, app_override|
+    found = cmd_probe_entry(root, app_override)
+    if !found.nil?
+      found || ""
+    elsif !app_override.strip.empty?
+      raise("entry file not found: #{app_override}")
+    else
+      raise("no compose.rbst, config/application.rbst, or application.rbst under #{root}")
+    end
+  end
+
+  helper :cmd_compose_parts, args: [:string], returns: :string_list do |compose_path|
+    parts = []
+    if Fs.is_file?(compose_path)
+      base = Path.parent(compose_path) || "."
+      Fs.read!(compose_path).lines.each do |raw|
+        line = raw.strip
+        next unless line.start_with?("part ")
+        rel = cmd_first_quoted(line)
+        if !rel.nil?
+          rs = rel || ""
+          if !rs.empty?
+            cand = Path.join(base, rs)
+            parts << cand if Fs.is_file?(cand)
+          end
+        end
+      end
+    end
+    parts
+  end
+
+  helper :cmd_is_compose?, args: [:string], returns: :bool do |path|
+    path.end_with?("compose.rbst")
+  end
+
+  helper :cmd_cargo_bin_name, args: [:string], returns: :string do |manifest_path|
+    return "" unless Fs.is_file?(manifest_path)
+    section = ""
+    pkg_name = ""
+    bin_name = ""
+    Fs.read!(manifest_path).lines.each do |raw|
+      line = raw.strip
+      next if line.empty? || line.start_with?("#")
+      if line.start_with?("[")
+        section = line
+      elsif line.start_with?("name")
+        rest = line.delete_prefix("name").strip
+        if rest.start_with?("=")
+          q = cmd_first_quoted(rest)
+          val = q || ""
+          if section == "[package]" && pkg_name.empty?
+            pkg_name = val
+          elsif section == "[[bin]]" && bin_name.empty?
+            bin_name = val
+          end
+        end
+      end
+    end
+    bin_name.empty? ? pkg_name : bin_name
+  end
+
+  helper :cmd_lock_env, args: [:string], returns: :string_list do |root|
+    vetted_lock = Path.join(Path.join(root, "vetted"), "Cargo.lock")
+    if (Env.get("R2R_LOCK") || "").strip.empty? && Fs.is_file?(vetted_lock)
+      ["R2R_LOCK=#{vetted_lock}"]
+    else
+      []
+    end
+  end
+
+  helper :cmd_manifest_emitted_lock?, args: [:string], returns: :bool do |out|
+    manifest_json = Path.join(out, "r2r-manifest.json")
+    Fs.is_file?(manifest_json) && Fs.read!(manifest_json).include?("\"Cargo.lock\"")
+  end
+
+  helper :cmd_build_cargo_args, args: [:string, :bool, :bool, :bool, :bool, :bool], returns: :string_list do |manifest, release, no_default_features, locked, offline, emitted_lock|
+    bargs = ["build", "--manifest-path", manifest]
+    bargs << "--release" if release
+    bargs << "--no-default-features" if no_default_features
+    bargs << "--locked" if locked || emitted_lock
+    bargs << "--offline" if offline
+    bargs
+  end
+
+  helper :cmd_test_cargo_args, args: [:string, :bool], returns: :string_list do |manifest, emitted_lock|
+    targs = ["test", "--manifest-path", manifest]
+    targs << "--locked" if emitted_lock
+    targs
+  end
+
+  helper :sokuryu_check, args: [:string, :string], returns: :string do |dir, app|
+    entry = cmd_find_entry(dir, app)
+    bin = cmd_r2r_bin()
+    outputs = []
+    if cmd_is_compose?(entry)
+      cmd_compose_parts(entry).each do |part_path|
+        out = cmd_run_capture(bin, ["check", part_path]).strip
+        outputs << out unless out.empty?
+      end
+    end
+    entry_out = cmd_run_capture(bin, ["check", entry]).strip
+    outputs << entry_out unless entry_out.empty?
+    outputs.empty? ? "ok: #{entry}" : outputs.join("\n")
+  end
+
+  helper :sokuryu_build, args: [:string, :string, :string, :bool, :bool, :bool, :bool, :bool], returns: :string do |dir, app, out_dir, emit_only, release, no_default_features, locked, offline|
+    entry = cmd_find_entry(dir, app)
+    bin = cmd_r2r_bin()
+    out = out_dir.strip.empty? ? Path.join(Path.join(dir, "build"), "app") : out_dir.strip
+    env_pairs = cmd_lock_env(dir)
+    code = Proc.status_with_env!(bin, ["build", "--emit-only", entry, "-o", out], env_pairs)
+    raise("emit failed for #{entry} (exit status: #{code})") if code != 0
+    return "emitted #{entry} -> #{out}" if emit_only
+
+    lock_path = Path.join(out, "Cargo.lock")
+    manifest = Path.join(out, "Cargo.toml")
+    emitted_lock = cmd_manifest_emitted_lock?(out)
+    stale_lock = Fs.is_file?(lock_path) && !emitted_lock && Fs.mtime_ms!(manifest) > Fs.mtime_ms!(lock_path)
+    if !Fs.is_file?(lock_path) || stale_lock
+      Fs.remove_file!(lock_path) if Fs.is_file?(lock_path)
+      gargs = ["generate-lockfile", "--manifest-path", manifest]
+      gargs << "--offline" if offline
+      gcode = Proc.status_with_env!("cargo", gargs, [])
+      raise("cargo generate-lockfile failed for #{manifest} (exit status: #{gcode})") if gcode != 0
+    end
+
+    bargs = cmd_build_cargo_args(manifest, release, no_default_features, locked, offline, emitted_lock)
+    bcode = Proc.status_with_env!("cargo", bargs, [])
+    raise("cargo build failed for #{manifest} (exit status: #{bcode})") if bcode != 0
+    "built #{entry} -> #{out}"
+  end
+
+  helper :sokuryu_server, args: [:string, :string, :string, :i64, :string, :bool, :bool, :bool, :bool], returns: :string do |dir, app, out_dir, port, bind, release, no_default_features, locked, offline|
+    sokuryu_build(dir, app, out_dir, false, release, no_default_features, locked, offline)
+    out = out_dir.strip.empty? ? Path.join(Path.join(dir, "build"), "app") : out_dir.strip
+    manifest = Path.join(out, "Cargo.toml")
+    name = cmd_cargo_bin_name(manifest)
+    raise("could not determine binary name from #{manifest}") if name.empty?
+
+    target_raw = Env.get_or("CARGO_TARGET_DIR", "").strip
+    target_dir = target_raw.empty? ? Path.join(out, "target") : target_raw
+    profile = release ? "release" : "debug"
+    bin_path = Path.join(Path.join(target_dir, profile), name)
+    env_pairs = ["PORT=#{port}"]
+    bind_s = bind.strip
+    env_pairs << "BIND=#{bind_s}" unless bind_s.empty?
+    code = Proc.status_with_env!(bin_path, [], env_pairs)
+    raise("server exited with exit status: #{code}") if code != 0
+    "server exited cleanly"
+  end
+
+  helper :cmd_build_check_law, args: [], returns: :bool do
+    tmp = Path.join(Env.temp_dir(), "sokuryu-build-law-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}")
+    Fs.mkdir_p!(tmp)
+    sokuryu_new("single_law", tmp, "sqlite", false)
+    single_dir = Path.join(tmp, "single_law")
+    raise("single entry") unless cmd_find_entry(single_dir, "") == Path.join(Path.join(single_dir, "config"), "application.rbst")
+    raise("missing override should be nil") unless cmd_probe_entry(single_dir, "no_such.rbst").nil?
+
+    comp_dir = Path.join(tmp, "compose_law")
+    Fs.mkdir_p!(Path.join(comp_dir, "config"))
+    web_p = Path.join(comp_dir, "web.rbst")
+    cfg_p = Path.join(Path.join(comp_dir, "config"), "application.rbst")
+    comp_p = Path.join(comp_dir, "compose.rbst")
+    Fs.write!(web_p, "application \"w\", version: \"0.1.0\" do\n  get \"/ping\" do\n    render plain: \"pong\"\n  end\nend\n")
+    Fs.write!(cfg_p, "application \"c\", version: \"0.1.0\" do\nend\n")
+    Fs.write!(comp_p, "compose :app do\n  part :cli, dsl: :cli\n  part :web, \"web.rbst\", dsl: :axum\nend\n")
+    raise("compose should beat config/application") unless cmd_find_entry(comp_dir, "") == comp_p
+    raise("override rel") unless cmd_find_entry(comp_dir, "config/application.rbst") == cfg_p
+    parts = cmd_compose_parts(comp_p)
+    raise("compose parts mismatch") unless parts.length == 1 && (parts[0] || "") == web_p
+    comp_only = Path.join(tmp, "compose_only")
+    Fs.mkdir_p!(comp_only)
+    Fs.write!(Path.join(comp_only, "web.rbst"), "application \"w\", version: \"0.1.0\" do\n  get \"/health\" do\n    render plain: \"ok\"\n  end\nend\n")
+    Fs.write!(Path.join(comp_only, "compose.rbst"), "compose :app do\n  part :cli, dsl: :cli\n  part :web, \"web.rbst\", dsl: :axum\nend\n")
+    routes_out = sokuryu_routes(comp_only, "text")
+    raise("compose routes missing /health: #{routes_out}") unless routes_out.include?("/health")
+
+    pkg_toml = Path.join(tmp, "Cargo.pkg.toml")
+    bin_toml = Path.join(tmp, "Cargo.bin.toml")
+    Fs.write!(pkg_toml, "[package]\nname = \"my_pkg\"\n[dependencies]\nfoo = \"1\"\n")
+    Fs.write!(bin_toml, "[package]\nname = \"my_pkg\"\n[[bin]]\nname = \"my_bin\"\n")
+    raise("pkg bin name") unless cmd_cargo_bin_name(pkg_toml) == "my_pkg"
+    raise("explicit bin name") unless cmd_cargo_bin_name(bin_toml) == "my_bin"
+
+    lock_root = Path.join(tmp, "lock_law")
+    Fs.mkdir_p!(Path.join(lock_root, "vetted"))
+    raise("cmd_lock_env without vetted lock") unless cmd_lock_env(lock_root).empty?
+    vetted_lock = Path.join(Path.join(lock_root, "vetted"), "Cargo.lock")
+    Fs.write!(vetted_lock, "# lock\n")
+    if (Env.get("R2R_LOCK") || "").strip.empty?
+      got_lock_env = cmd_lock_env(lock_root)
+      raise("cmd_lock_env with vetted lock") unless got_lock_env.length == 1 && (got_lock_env[0] || "") == "R2R_LOCK=#{vetted_lock}"
+    end
+
+    out_no_manifest = Path.join(tmp, "out_no_manifest")
+    Fs.mkdir_p!(out_no_manifest)
+    raise("manifest missing should be false") if cmd_manifest_emitted_lock?(out_no_manifest)
+    Fs.write!(Path.join(out_no_manifest, "r2r-manifest.json"), "{\"files\":[\"Cargo.toml\",\"src/main.rs\"]}\n")
+    raise("manifest without Cargo.lock should be false") if cmd_manifest_emitted_lock?(out_no_manifest)
+
+    out_with_lock = Path.join(tmp, "out_with_lock")
+    Fs.mkdir_p!(out_with_lock)
+    Fs.write!(Path.join(out_with_lock, "r2r-manifest.json"), "{\"files\":[\"Cargo.toml\",\"Cargo.lock\",\"src/main.rs\"]}\n")
+    raise("manifest with Cargo.lock should be true") unless cmd_manifest_emitted_lock?(out_with_lock)
+
+    m_path = Path.join(tmp, "Cargo.toml")
+    b_unlocked = cmd_build_cargo_args(m_path, false, false, false, false, false)
+    raise("build unlocked should omit --locked") if b_unlocked.include?("--locked")
+    b_emitted = cmd_build_cargo_args(m_path, false, false, false, false, true)
+    raise("build emitted should include --locked") unless b_emitted.include?("--locked")
+    b_explicit = cmd_build_cargo_args(m_path, true, true, true, true, false)
+    raise("build explicit locked should include --locked") unless b_explicit.include?("--locked") && b_explicit.include?("--release") && b_explicit.include?("--no-default-features") && b_explicit.include?("--offline")
+
+    t_unlocked = cmd_test_cargo_args(m_path, false)
+    raise("test unlocked should omit --locked") if t_unlocked.include?("--locked")
+    t_locked = cmd_test_cargo_args(m_path, true)
+    raise("test emitted should include --locked") unless t_locked.include?("--locked")
+
+    if !McpTools.r2r_bin.empty?
+      chk = sokuryu_check(single_dir, "")
+      raise("sokuryu_check empty") if chk.strip.empty?
+    end
+    Fs.remove_dir_all!(tmp)
+    true
+  end
+end

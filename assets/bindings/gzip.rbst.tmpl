@@ -1,0 +1,12 @@
+module Gzip
+  crate "flate2", "1.1", default_features: false, features: ["zlib-rs", "runtime_detection"]
+  rust_file "gzip_rt.rs", as: :gzip_rt
+
+  sig { params(data: Bytes).returns(Bytes) }
+  rust "gzip_rt::compress(data)", fallible: true
+  def self.compress(data); end
+
+  sig { params(data: Bytes).returns(Bytes) }
+  rust "gzip_rt::decompress(data)", fallible: true
+  def self.decompress(data); end
+end

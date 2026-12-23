@@ -1,0 +1,414 @@
+fragment dsl: :shared do
+  # Database actions and the dev/test/bench loops for the Sokuryu CLI.
+
+  helper :cmd_read_lines, args: [:string], returns: :string_list do |path|
+    Fs.read(path).unwrap_or("").lines.map { |l| l.strip }.select { |l| !l.empty? }
+  end
+
+  helper :cmd_run_sql_file, args: [:string, :string, :string], returns: :string do |root, backend, file|
+    if backend == "postgres"
+      url = Env.get("DATABASE_URL") || ""
+      if url.strip.empty?
+        raise("postgres needs DATABASE_URL to run migrations")
+      else
+        code = Proc.status("psql", ["-d", url, "-v", "ON_ERROR_STOP=1", "-f", "#{file}"]).unwrap_or_else { |e| raise("run psql: #{e}") }
+        if code == 0
+          ""
+        else
+          raise("psql failed on #{file}")
+        end
+      end
+    elsif backend == "mysql"
+      quoted = file.replace("'", "'\\''")
+      shell = "mysql \"$DATABASE_URL\" < '#{quoted}'"
+      code = Proc.status("sh", ["-c", shell]).unwrap_or_else { |e| raise("run mysql: #{e}") }
+      if code == 0
+        ""
+      else
+        raise("mysql failed on #{file}")
+      end
+    else
+      sql = Fs.read(file).unwrap_or_else { |e| raise("read #{file}: #{e}") }
+      db = Path.join(Path.join(root, "db"), "development.sqlite3")
+      Sqlite.exec_batch(db, "PRAGMA journal_mode=WAL;").unwrap_or_else { |e| raise("enable WAL on #{db}: #{e}") }
+      Sqlite.exec_batch(db, sql).unwrap_or_else { |e| raise("sqlite failed on #{file}: #{e}") }
+      ""
+    end
+  end
+
+  helper :cmd_db_create, args: [:string, :string], returns: :string do |root, backend|
+    db_dir = Path.join(root, "db")
+    Fs.mkdir_p(db_dir).unwrap_or_else { |e| raise("#{e}") }
+    if backend == "mysql" || backend == "postgres"
+      url = Env.get("DATABASE_URL") || ""
+      if url.strip.empty?
+        raise("#{backend} needs DATABASE_URL; create the database with your server tooling first")
+      else
+        "#{backend}: ensure the database named in DATABASE_URL exists"
+      end
+    else
+      db = Path.join(db_dir, "development.sqlite3")
+      Sqlite.exec_batch(db, "PRAGMA journal_mode=WAL;").unwrap_or_else { |e| raise("enable WAL on #{db}: #{e}") }
+      "created #{db} (sqlite WAL)"
+    end
+  end
+
+  helper :cmd_db_migrate, args: [:string, :string], returns: :string do |root, backend|
+    dir = Path.join(Path.join(root, "db"), "migrate")
+    if !Fs.is_dir?(dir)
+      raise("no migrations directory at #{dir}")
+    else
+      applied_path = Path.join(Path.join(root, "db"), "schema_migrations")
+      applied = cmd_read_lines(applied_path)
+      names = Fs.read_dir(dir).unwrap_or_else { |e| raise("read #{dir}: #{e}") }.select { |n| (Path.extension(Path.join(dir, n)) || "") == "sql" }.sort
+      pending = names.select { |n| !applied.include?(n) }
+      pending.each { |n| cmd_run_sql_file(root, backend, Path.join(dir, n)) }
+      joined = applied.concat(pending).join("\n")
+      Fs.write(applied_path, "#{joined}\n").unwrap_or_else { |e| raise("write #{applied_path}: #{e}") }
+      if !pending.empty?
+        schema_path = cmd_db_schema_path(root)
+        if Fs.is_file?(schema_path)
+          schema_text = Fs.read(schema_path).unwrap_or_else { |e| raise("read #{schema_path}: #{e}") }
+          snap_path = Path.join(Path.join(root, "db"), "schema.snapshot.rbst")
+          Fs.write(snap_path, schema_text).unwrap_or_else { |e| raise("write #{snap_path}: #{e}") }
+        end
+      end
+      if pending.empty?
+        "database is already up to date"
+      else
+        "applied #{pending.length} migration(s): #{pending.join(", ")}"
+      end
+    end
+  end
+
+  helper :cmd_db_rollback, args: [:string, :string], returns: :string do |root, backend|
+    applied_path = Path.join(Path.join(root, "db"), "schema_migrations")
+    applied = cmd_read_lines(applied_path)
+    if applied.empty?
+      "nothing to roll back"
+    else
+      last = applied.last || ""
+      rest = (0...(applied.length - 1)).map { |i| applied[i] || "" }
+      migrate = Path.join(Path.join(root, "db"), "migrate")
+      file = Path.join(migrate, last)
+      stem = Path.file_stem(file) || ""
+      down_dir = Path.parent(file) || root
+      down = Path.join(down_dir, "#{stem}.down.sql")
+      has_down = Fs.is_file?(down)
+      if has_down
+        cmd_run_sql_file(root, backend, down)
+      end
+      body = rest.empty? ? "" : "#{rest.join("\n")}\n"
+      Fs.write(applied_path, body).unwrap_or_else { |e| raise("write #{applied_path}: #{e}") }
+      if has_down
+        "rolled back #{last} using #{down}"
+      else
+        "rolled back #{last} in the ledger (no matching .down.sql)"
+      end
+    end
+  end
+
+  helper :cmd_db_seed, args: [:string, :string], returns: :string do |root, backend|
+    seed = Path.join(Path.join(root, "db"), "seed.sql")
+    if !Fs.is_file?(seed)
+      raise("no seed file at #{seed}")
+    else
+      cmd_run_sql_file(root, backend, seed)
+      "seeded from #{seed}"
+    end
+  end
+
+  helper :cmd_db_status, args: [:string, :string], returns: :string do |root, backend|
+    applied = cmd_read_lines(Path.join(Path.join(root, "db"), "schema_migrations"))
+    if backend == "mysql" || backend == "postgres"
+      "database: #{backend} (DATABASE_URL)\nmigrations: #{applied.length} applied"
+    else
+      db = Path.join(Path.join(root, "db"), "development.sqlite3")
+      if !Fs.is_file?(db)
+        raise("database does not exist at #{db} (run 'sokuryu db create' first)")
+      else
+        tables = Sqlite.query_rows(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", []).unwrap_or_else { |e| raise("query tables in #{db}: #{e}") }.map { |row| row[0] || "" }
+        body = if tables.empty?
+          "\n  (none)"
+        else
+          tables.select { |t| cmd_is_ident(t) }.map { |t|
+            counted = Sqlite.query_scalar(db, "SELECT COUNT(*) FROM \"#{t}\"", []).unwrap_or_else { |e| raise("count rows in #{t}: #{e}") }
+            cv = counted || "0"
+            "\n  #{t}: #{cv} row(s)"
+          }.join("")
+        end
+        "database: #{db} (sqlite)\nmigrations: #{applied.length} applied\ntables:#{body}"
+      end
+    end
+  end
+
+  helper :cmd_db_schema_path, args: [:string], returns: :string do |root|
+    schema = Path.join(Path.join(root, "db"), "schema.rbst")
+    Fs.is_file?(schema) ? schema : cmd_find_app(root)
+  end
+
+  helper :cmd_db_slug, args: [:string], returns: :string do |raw|
+    slug = GenHelpers.snake(raw)
+    slug.empty? ? "schema_diff" : slug
+  end
+
+  helper :cmd_db_diff, args: [:string, :string, :bool, :string, :string], returns: :string do |root, backend, write, name, from|
+    current = cmd_db_schema_path(root)
+    db_dir = Path.join(root, "db")
+    snap = Path.join(db_dir, "schema.snapshot.rbst")
+    baseline = if !from.empty?
+      from
+    elsif Fs.is_file?(snap)
+      snap
+    else
+      "-"
+    end
+    bin = cmd_r2r_bin()
+    sql = cmd_run_capture(bin, ["schema-diff", "--ddl", backend, baseline, current])
+    if !write
+      sql
+    elsif sql.strip.empty? || sql.start_with?("-- schema is up to date")
+      "schema is already up to date (no migration written)"
+    else
+      mig_dir = Path.join(db_dir, "migrate")
+      Fs.mkdir_p(mig_dir).unwrap_or_else { |e| raise("#{e}") }
+      num = GenHelpers.pad3(GenHelpers.next_migration_num(mig_dir))
+      slug = cmd_db_slug(name)
+      mig_path = Path.join(mig_dir, "#{num}_#{slug}.sql")
+      Fs.write(mig_path, "#{sql}\n").unwrap_or_else { |e| raise("write #{mig_path}: #{e}") }
+      "wrote #{mig_path}"
+    end
+  end
+
+  helper :cmd_db_backend, args: [:string], returns: :string do |root|
+    app = cmd_find_app(root)
+    text = Fs.read!(app)
+    if text.include?("database :mysql")
+      "mysql"
+    elsif text.include?("database :postgres")
+      "postgres"
+    else
+      "sqlite"
+    end
+  end
+
+  helper :cmd_db_prepare, args: [:string, :string], returns: :string do |root, backend|
+    db = Path.join(Path.join(root, "db"), "development.sqlite3")
+    existed = backend == "sqlite" && Fs.is_file?(db)
+    steps = [cmd_db_create(root, backend), cmd_db_migrate(root, backend)]
+    seed = Path.join(Path.join(root, "db"), "seed.sql")
+    if backend == "sqlite" && !existed && Fs.is_file?(seed)
+      steps << cmd_db_seed(root, backend)
+    end
+    steps.join("\n")
+  end
+
+  helper :cmd_db_reset, args: [:string, :string], returns: :string do |root, backend|
+    if backend == "postgres" || backend == "mysql"
+      raise("db reset is not supported automatically for #{backend}; drop and recreate the database in DATABASE_URL with your server tooling, then run 'sokuryu db prepare'")
+    end
+    db_dir = Path.join(root, "db")
+    db = Path.join(db_dir, "development.sqlite3")
+    targets = [
+      db,
+      "#{db}-wal",
+      "#{db}-shm",
+      Path.join(db_dir, "schema_migrations"),
+      Path.join(db_dir, "schema.snapshot.rbst"),
+    ]
+    targets.each do |p|
+      Fs.remove_file!(p) if Fs.exists?(p)
+    end
+    steps = ["reset #{db}", cmd_db_create(root, backend), cmd_db_migrate(root, backend)]
+    seed = Path.join(db_dir, "seed.sql")
+    steps << cmd_db_seed(root, backend) if Fs.is_file?(seed)
+    steps.join("\n")
+  end
+
+  helper :sokuryu_dbconsole, args: [:string], returns: :string do |dir|
+    root = dir
+    backend = cmd_db_backend(root)
+    rc = if backend == "postgres"
+      url = (Env.get("DATABASE_URL") || "").strip
+      raise("postgres dbconsole requires DATABASE_URL") if url.empty?
+      Proc.exec_interactive!("psql", [url])
+    elsif backend == "mysql"
+      url = (Env.get("DATABASE_URL") || "").strip
+      raise("mysql dbconsole requires DATABASE_URL") if url.empty?
+      Proc.exec_interactive!("mysql", [url])
+    else
+      db = Path.join(Path.join(root, "db"), "development.sqlite3")
+      raise("database does not exist at #{db} (run 'sokuryu db prepare' first)") unless Fs.is_file?(db)
+      Proc.exec_interactive!("sqlite3", [db])
+    end
+    raise("dbconsole exited with status #{rc}") if rc != 0
+    "dbconsole exited cleanly"
+  end
+
+  helper :sokuryu_db, args: [:string, :string, :bool, :string, :string], returns: :string do |action, dir, write, name, from|
+    root = dir
+    backend = cmd_db_backend(root)
+    if action == "create"
+      cmd_db_create(root, backend)
+    elsif action == "migrate"
+      cmd_db_migrate(root, backend)
+    elsif action == "rollback"
+      cmd_db_rollback(root, backend)
+    elsif action == "seed"
+      cmd_db_seed(root, backend)
+    elsif action == "status"
+      cmd_db_status(root, backend)
+    elsif action == "diff"
+      cmd_db_diff(root, backend, write, name, from)
+    elsif action == "prepare"
+      cmd_db_prepare(root, backend)
+    elsif action == "reset"
+      cmd_db_reset(root, backend)
+    else
+      raise("unknown db action '#{action}' (expected create, migrate, rollback, seed, status, diff, prepare, or reset)")
+    end
+  end
+
+  helper :cmd_run_capture, args: [:string, :string_list], returns: :string do |prog, args|
+    out = Proc.run(prog, args).unwrap_or_else { |e| raise("run \"#{prog}\": #{e}") }
+    text = out.stdout.strip
+    err = out.stderr.strip
+    combined = if err.empty?
+      text
+    elsif text.empty?
+      err
+    else
+      "#{text}\n#{err}"
+    end
+    if out.ok?
+      combined
+    else
+      raise("command failed (exit status: #{out.status}):\n#{combined}")
+    end
+  end
+
+  helper :cmd_dev_env, args: [:string, :i64, :string], returns: :string_list do |root, port, bind|
+    env_pairs = ["PORT=#{port}", "SOKURYU_ENV=development"]
+    bind_s = bind.strip
+    env_pairs << "BIND=#{bind_s}" unless bind_s.empty?
+    cmd_lock_env(root).each { |p| env_pairs << p }
+    env_pairs
+  end
+
+  helper :sokuryu_dev, args: [:string, :i64, :string, :string], returns: :string do |dir, port, bind, app|
+    root = dir
+    entry = cmd_find_entry(root, app)
+    bin = cmd_r2r_bin()
+    out = Path.join(Path.join(root, "build"), "dev")
+    env_pairs = cmd_dev_env(root, port, bind)
+    code = Proc.status_with_env!(bin, ["dev", entry, "-o", out], env_pairs)
+    if code == 0
+      "dev loop exited cleanly on port #{port}"
+    else
+      raise("dev loop exited with exit status: #{code}")
+    end
+  end
+
+  helper :sokuryu_test, args: [:string, :bool, :string], returns: :string do |dir, tier0, app|
+    root = dir
+    entry = cmd_find_entry(root, app)
+    bin = cmd_r2r_bin()
+    log = sokuryu_check(root, app)
+    if tier0
+      laws = cmd_run_capture(bin, ["law", entry])
+      "#{log}\n#{laws}\ntier0 laws evaluated"
+    else
+      out = Path.join(Path.join(root, "build"), "test")
+      bcode = Proc.status_with_env!(bin, ["build", entry, "--emit-only", "-o", out], cmd_lock_env(root))
+      raise("emit failed for #{entry} (exit status: #{bcode})") if bcode != 0
+      manifest = Path.join(out, "Cargo.toml")
+      lock_path = Path.join(out, "Cargo.lock")
+      emitted_lock = cmd_manifest_emitted_lock?(out)
+      stale_lock = Fs.is_file?(lock_path) && !emitted_lock && Fs.mtime_ms!(manifest) > Fs.mtime_ms!(lock_path)
+      if !Fs.is_file?(lock_path) || stale_lock
+        Fs.remove_file!(lock_path) if Fs.is_file?(lock_path)
+        cmd_run_capture("cargo", ["generate-lockfile", "--manifest-path", manifest])
+      end
+      tested = cmd_run_capture("cargo", cmd_test_cargo_args(manifest, emitted_lock))
+      "#{log}\nemitted #{entry} -> #{out}\n#{tested}"
+    end
+  end
+
+  helper :sokuryu_bench, args: [:string, :i64, :string], returns: :string do |dir, budget_ms, app|
+    start = Time.now_ms
+    sokuryu_check(dir, app)
+    elapsed = Time.elapsed_ms(start)
+    if elapsed > budget_ms
+      raise("check took #{elapsed} ms, over the #{budget_ms} ms budget")
+    else
+      "check took #{elapsed} ms (budget #{budget_ms} ms)"
+    end
+  end
+
+  helper :cmd_r2r_bin, args: [], returns: :string do
+    sokuryu_bin = Env.get_or("SOKURYU_R2R_BIN", "").strip
+    r2r_bin = Env.get_or("R2R_BIN", "").strip
+    fast_rel = "../r2r/target/fast-release/r2r"
+    dbg = "../r2r/target/debug/r2r"
+    if !sokuryu_bin.empty?
+      sokuryu_bin
+    elsif !r2r_bin.empty?
+      r2r_bin
+    elsif Fs.is_file?(fast_rel)
+      fast_rel
+    elsif Fs.is_file?(dbg)
+      dbg
+    else
+      "r2r"
+    end
+  end
+
+  helper :cmd_resolve_target, args: [:string, :string, :bool], returns: :string do |dir, file, app_fallback|
+    f = file.strip
+    if !f.empty?
+      d = dir.strip
+      if !d.empty? && d != "." && !f.start_with?("/") && !Fs.exists?(f)
+        cand = Path.join(d, f)
+        Fs.exists?(cand) ? cand : f
+      else
+        f
+      end
+    elsif app_fallback
+      cmd_find_entry(dir, "")
+    else
+      d = dir.strip
+      d.empty? ? "." : d
+    end
+  end
+
+  helper :sokuryu_fmt, args: [:string, :string, :bool, :bool], returns: :string do |dir, file, check, stdout|
+    target = cmd_resolve_target(dir, file, false)
+    args = ["fmt", target]
+    args << "--check" if check
+    args << "--stdout" if stdout
+    cmd_run_capture(cmd_r2r_bin(), args)
+  end
+
+  helper :sokuryu_inspect, args: [:string, :string, :string, :string, :bool], returns: :string do |dir, file, at, format, catalog|
+    target = cmd_resolve_target(dir, file, true)
+    args = ["inspect", target, "--format", format]
+    at_s = at.strip
+    if !at_s.empty?
+      args << "--at"
+      args << at_s
+    end
+    args << "--catalog" if catalog
+    cmd_run_capture(cmd_r2r_bin(), args)
+  end
+
+  helper :sokuryu_expand, args: [:string, :string, :string, :string], returns: :string do |dir, file, at, format|
+    target = cmd_resolve_target(dir, file, true)
+    args = ["expand", target, "--format", format]
+    at_s = at.strip
+    if !at_s.empty?
+      args << "--at"
+      args << at_s
+    end
+    cmd_run_capture(cmd_r2r_bin(), args)
+  end
+end

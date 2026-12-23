@@ -1,0 +1,238 @@
+fragment dsl: :shared do
+  # sokuryu generate pack traces / telemetry collector: the dogfooded /sokuryu/traces
+  # OTLP collector pack, its proto contracts, and the SQLite span store.
+
+  embed_file "assets/otel/otel_spans.sqlite.sql", as: :otel_spans_sqlite_ddl
+  embed_file "assets/otel/otlp_trace.proto", as: :otlp_trace_proto
+  embed_file "assets/otel/envoy_ext_authz.proto", as: :envoy_ext_authz_proto
+
+  struct :TracesOpts do
+    field :mount_at, :string
+    field :depends_on, :string_list
+    field :exports, :string_list
+  end
+
+  module T7bOtelGen
+    extend self
+
+    # A bare "collector" item or an explicit collector:true/yes/1/on option.
+    #: (String) -> bool
+    def collector_item?(raw)
+      item = raw.strip
+      return true if item == "collector"
+      idx = item.index(":")
+      return false if idx.nil?
+      pos = idx || 0
+      key = (item[0, pos] || "").strip
+      value = (item[(pos + 1), item.length] || "")
+      key == "collector" && truthy?(value)
+    end
+
+    # The traces preset applies only when no explicit owns_tables was given.
+    #: (String, Array[String]) -> bool
+    def traces_pack?(name, items)
+      return false unless GenHelpers.snake(name) == "traces"
+      !items.any? { |raw|
+        item = raw.strip
+        idx = item.index(":")
+        key = idx.nil? ? item : (item[0, idx || 0] || "").strip
+        key == "owns_tables" || key == "owns_table"
+      }
+    end
+
+    #: (String, Array[String]) -> String
+    def generate_pack_traces(root, items)
+      ensure_stack(root, parse_options(items))
+    end
+
+    #: (String, Array[String]) -> String
+    def generate_telemetry_collector(root, items)
+      raise("no config/application.rbst under #{root}") unless Fs.is_file?(GenHelpers.app_file(root))
+      ensure_stack(root, parse_options(items.reject { |raw| collector_item?(raw) }))
+    end
+
+    #: (String) -> bool
+    def truthy?(value)
+      t = value.strip
+      t == "true" || t == "yes" || t == "1" || t == "on"
+    end
+
+    #: (Array[String]) -> TracesOpts
+    def parse_options(items)
+      opts = TracesOpts.new
+      items.each do |raw|
+        item = raw.strip
+        next if item.empty? || collector_item?(item)
+        idx = item.index(":")
+        raise("invalid traces option '#{item}' (expected depends_on:, exports:, or at:)") if idx.nil?
+        pos = idx || 0
+        key = (item[0, pos] || "").strip
+        value = item[(pos + 1), item.length] || ""
+        if key == "depends_on" || key == "depends"
+          GenHelpers.split_csv(value).each do |entry|
+            dep = GenHelpers.snake(entry)
+            raise("invalid pack dependency '#{entry}' in depends_on") unless GenHelpers.valid_snake_ident?(dep)
+            opts.depends_on = GenHelpers.push_unique(opts.depends_on, dep)
+          end
+        elsif key == "exports" || key == "export"
+          GenHelpers.split_csv(value).each do |entry|
+            sym = trim_leading_colons(entry.strip)
+            raise("invalid export symbol '#{entry}'") if sym.empty?
+            opts.exports = GenHelpers.push_unique(opts.exports, sym)
+          end
+        elsif key == "at" || key == "mount" || key == "prefix"
+          cleaned = value.strip
+          if cleaned.empty? || unsafe_mount_char?(cleaned)
+            raise("invalid mount prefix '#{cleaned}'")
+          end
+          opts.mount_at = cleaned.start_with?("/") ? cleaned : "/#{cleaned}"
+        elsif key == "owns_tables" || key == "owns_table"
+          raise("traces preset owns :otel_spans; omit owns_tables to use the preset")
+        else
+          raise("unknown traces option '#{key}' (expected depends_on, exports, or at)")
+        end
+      end
+      opts
+    end
+
+    #: (String) -> String
+    def trim_leading_colons(raw)
+      raw.sub(/\A:+/, "")
+    end
+
+    #: (String) -> bool
+    def unsafe_mount_char?(text)
+      text.chars.any? { |c| c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\"" || c == "\\" }
+    end
+
+    #: (TracesOpts) -> String
+    def render_pack_manifest(opts)
+      "pack :traces do\n  owns_tables [:otel_spans]\n  depends_on #{GenHelpers.format_sym_list(opts.depends_on)}\n  exports #{GenHelpers.format_sym_list(opts.exports)}\n\n  get \"/status\" do\n    text \"traces pack ready\"\n  end\nend\n"
+    end
+
+    #: (String, TracesOpts) -> bool
+    def merge_manifest(pack_path, opts)
+      text = Fs.read!(pack_path)
+      merged = GenHelpers.merge_sym_list_directive(text, "owns_tables", ["otel_spans"])
+      if !opts.depends_on.empty?
+        merged = GenHelpers.merge_sym_list_directive(merged, "depends_on", opts.depends_on)
+      end
+      if !opts.exports.empty?
+        merged = GenHelpers.merge_sym_list_directive(merged, "exports", opts.exports)
+      end
+      GenHelpers.write_file(pack_path, merged)
+    end
+
+    #: (String, String, String) -> bool
+    def write_proto(proto_dir, name, body)
+      path = Path.join(proto_dir, name)
+      GenHelpers.write_file(path, body) if (Fs.read(path).ok || "") != body
+      true
+    end
+
+    #: (String) -> bool
+    def ensure_proto_contract(dir)
+      proto_dir = Path.join(dir, "proto")
+      Fs.mkdir_p!(proto_dir)
+      write_proto(proto_dir, "otlp_trace.proto", embed(:otlp_trace_proto))
+      write_proto(proto_dir, "envoy_ext_authz.proto", embed(:envoy_ext_authz_proto))
+      true
+    end
+
+    # Append collector: true before any trailing comment on a telemetry line.
+    #: (String) -> String
+    def upgrade_telemetry_line(existing)
+      trimmed = existing.rstrip
+      pos = trimmed.index(" #")
+      body = trimmed
+      comment = ""
+      if !pos.nil?
+        at = pos || 0
+        body = (trimmed[0, at] || "").rstrip
+        comment = trimmed[at, trimmed.length] || ""
+      end
+      sep = body.end_with?(",") ? " " : ", "
+      "#{body}#{sep}collector: true#{comment}"
+    end
+
+    #: (String, String) -> bool
+    def ensure_mount(root, mount_at)
+      path = GenHelpers.app_file(root)
+      text = Fs.read!(path)
+      if GenHelpers.has_decl_prefix?(text, "mount :traces")
+        false
+      else
+        GenHelpers.write_file(path, GenHelpers.insert_before_end(text, "  mount :traces, at: \"#{mount_at}\"\n"))
+      end
+    end
+
+    #: (String, String) -> bool
+    def ensure_collector_telemetry(root, app_name)
+      path = GenHelpers.app_file(root)
+      lines = Fs.read!(path).lines
+      idx = (0...lines.length).find { |i|
+        t = (lines[i] || "").lstrip
+        !t.start_with?("#") && t.start_with?("telemetry :otel")
+      }
+      if !idx.nil?
+        at = idx || 0
+        existing = lines[at] || ""
+        return false if existing.include?("collector:")
+        upgraded = (0...lines.length).map { |j| j == at ? upgrade_telemetry_line(existing) : (lines[j] || "") }
+        GenHelpers.write_file(path, upgraded.join("\n") + "\n")
+        return true
+      end
+      end_idx = (0...lines.length).reduce(-1) { |acc, j| (lines[j] || "").strip == "end" ? j : acc }
+      raise("#{path} has no closing end") if end_idx < 0
+      stop = end_idx
+      head = (0...stop).map { |j| lines[j] || "" }
+      tail = (stop...lines.length).map { |j| lines[j] || "" }
+      inserted = "  telemetry :otel, service: \"#{app_name}\", request_id: true, collector: true"
+      GenHelpers.write_file(path, head.concat([inserted]).concat(tail).join("\n") + "\n")
+      true
+    end
+
+    #: (String) -> String
+    def ensure_migration(root)
+      dir = Path.join(Path.join(root, "db"), "migrate")
+      Fs.mkdir_p!(dir)
+      names = Fs.read_dir(dir).ok || []
+      existing = names.find { |name| name.end_with?("_create_otel_spans.sql") } || ""
+      if !existing.empty?
+        Path.join(dir, existing)
+      else
+        path = Path.join(dir, "#{GenHelpers.pad3(GenHelpers.next_migration_num(dir))}_create_otel_spans.sql")
+        GenHelpers.write_file(path, "-- otel_spans for /sokuryu/traces (SQLite WAL runtime)\n#{embed(:otel_spans_sqlite_ddl)}")
+        path
+      end
+    end
+
+    #: (String, TracesOpts) -> String
+    def ensure_stack(root, opts)
+      mount_at = opts.mount_at.empty? ? "/sokuryu/traces" : opts.mount_at
+      dir = Path.join(Path.join(root, "packs"), "traces")
+      ["models", "services", "controllers", "views", "proto"].each { |sub| Fs.mkdir_p!(Path.join(dir, sub)) }
+      pack_path = Path.join(dir, "pack.rbst")
+      created = false
+      if Fs.is_file?(pack_path)
+        merge_manifest(pack_path, opts)
+      else
+        GenHelpers.write_file(pack_path, render_pack_manifest(opts))
+        created = true
+      end
+      readme = Path.join(dir, "README.md")
+      unless Fs.is_file?(readme)
+        GenHelpers.write_file(readme, "# traces Sokuryu Pack\n\nDogfooded `/sokuryu/traces` OTLP/HTTP collector pack.\n\nWired as:\n\n    use_dsl \"packs/traces/pack.rbst\"\n    mount :traces, at: \"#{mount_at}\"\n")
+      end
+      ensure_proto_contract(dir)
+      if Fs.is_file?(GenHelpers.app_file(root))
+        GenHelpers.add_use_dsl(root, "packs/traces/pack.rbst")
+        ensure_mount(root, mount_at)
+        ensure_collector_telemetry(root, GenHelpers.read_app_name(root))
+      end
+      ensure_migration(root)
+      verb = created ? "generated" : "updated"
+      "#{verb} packs/traces/pack.rbst (mounted at #{mount_at}) with SQLite WAL otel_spans migration\n/sokuryu/traces is fail-closed in production unless SOKURYU_TRACES_ALLOW_PROD=1 is set\nrun 'r2r check config/application.rbst'"
+    end
+  end
+end

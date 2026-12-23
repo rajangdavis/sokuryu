@@ -1,0 +1,9 @@
+module Sanitizer
+  crate "ammonia", "4.2"
+
+  sig { params(html: String).returns(String) }
+  rust "ammonia::clean(html)"
+  def self.clean(html); end
+
+  example :clean, "<script>alert(1)</script><b>safe</b>", expect: "<b>safe</b>"
+end

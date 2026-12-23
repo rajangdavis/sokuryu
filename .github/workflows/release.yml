@@ -1,0 +1,494 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer version for dry-run packaging validation (without leading v, e.g. 0.1.0)"
+        required: true
+        type: string
+      r2r_version:
+        description: "r2r release version used to compile sokuryu (without leading v, e.g. 0.2.0)"
+        required: false
+        default: "0.2.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    env:
+      RUSTFLAGS: "-Dwarnings"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve release and r2r versions
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_R2R_VERSION: ${{ inputs.r2r_version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            version="${INPUT_VERSION:-}"
+            version="${version#v}"
+          fi
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid SemVer version: ${version}" >&2
+            exit 1
+          fi
+          r2r_version="${INPUT_R2R_VERSION:-0.2.0}"
+          r2r_version="${r2r_version#v}"
+          if [[ ! "${r2r_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid SemVer r2r_version: ${r2r_version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "r2r_version=${r2r_version}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install r2r toolchain (${{ steps.meta.outputs.r2r_version }})
+        shell: bash
+        env:
+          R2R_VERSION: ${{ steps.meta.outputs.r2r_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          archive="r2r-v${R2R_VERSION}-${TARGET}.tar.gz"
+          base_url="https://github.com/rajangdavis/r2r/releases/download/v${R2R_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base_url}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
+          (
+            cd "${tmp}"
+            line="$(grep -E "[[:space:]]\*?${archive}$" SHA256SUMS || true)"
+            if [ -z "${line}" ]; then
+              echo "ERROR: ${archive} missing from r2r SHA256SUMS" >&2
+              exit 1
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "${line}" | sha256sum -c -
+            else
+              printf '%s\n' "${line}" | shasum -a 256 -c -
+            fi
+            tar -xzf "${archive}"
+          )
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${tmp}/r2r-v${R2R_VERSION}-${TARGET}/r2r" "${HOME}/.local/bin/r2r"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          "${HOME}/.local/bin/r2r" --version
+
+      - name: Check, emit, and build sokuryu release binary
+        run: |
+          set -euo pipefail
+          r2r check compose.rbst
+          r2r build --emit-only compose.rbst -o build/sokuryu
+          if [ -f build/sokuryu/Cargo.lock ]; then
+            cargo build --release --locked --manifest-path build/sokuryu/Cargo.toml --target ${{ matrix.target }}
+          else
+            cargo build --release --manifest-path build/sokuryu/Cargo.toml --target ${{ matrix.target }}
+          fi
+
+      - name: Verify CLI version and smoke scaffold
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          bin="./build/sokuryu/target/${TARGET}/release/sokuryu"
+          ver_flag="$("${bin}" --version)"
+          ver_cmd="$("${bin}" version)"
+          echo "CLI --version: ${ver_flag}"
+          echo "CLI version:   ${ver_cmd}"
+          case "${ver_flag}" in
+            *"${VERSION}"*) ;;
+            *) echo "ERROR: ${bin} --version (${ver_flag}) does not match ${VERSION}" >&2; exit 1 ;;
+          esac
+          case "${ver_cmd}" in
+            *"${VERSION}"*) ;;
+            *) echo "ERROR: ${bin} version (${ver_cmd}) does not match ${VERSION}" >&2; exit 1 ;;
+          esac
+          rm -rf /tmp/smoke_test
+          mkdir -p /tmp/smoke_test
+          "${bin}" new smoke --dir /tmp/smoke_test --db sqlite
+          test -f /tmp/smoke_test/smoke/config/application.rbst
+          rm -rf /tmp/smoke_test
+          mcp_out="$(
+            printf '%s\n%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0.1.0"}}}' \
+              '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+              | SOKURYU_AUTH_SECRET="sokuryu-release-smoke-secret-0123456789abcdef" "${bin}" mcp
+          )"
+          grep -Eq '"name"[[:space:]]*:[[:space:]]*"sokuryu"' <<<"${mcp_out}"
+          grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"${VERSION}\"" <<<"${mcp_out}"
+
+      - name: Stage and package single-binary tarball
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="sokuryu-v${VERSION}-${TARGET}"
+          archive="${stage}.tar.gz"
+          rm -rf "${stage}" "${archive}"
+          mkdir -p "${stage}"
+
+          install -m 0755 "build/sokuryu/target/${TARGET}/release/sokuryu" "${stage}/sokuryu"
+          install -m 0644 LICENSE "${stage}/LICENSE"
+          install -m 0644 README.md "${stage}/README.md"
+
+          # Verify single-executable archive layout so mise exposes only sokuryu on PATH.
+          exec_count=0
+          exec_names=""
+          for f in "${stage}"/*; do
+            if [ -f "$f" ] && [ -x "$f" ]; then
+              exec_count=$((exec_count + 1))
+              exec_names="${exec_names} $(basename "$f")"
+            fi
+          done
+          if [ "${exec_count}" -ne 1 ] || [ "${exec_names}" != " sokuryu" ]; then
+            echo "ERROR: expected exactly 1 executable (sokuryu) in ${stage}, found ${exec_count}:${exec_names}" >&2
+            exit 1
+          fi
+
+          tar -czf "${archive}" "${stage}"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${archive}" > "${archive}.sha256"
+          else
+            shasum -a 256 "${archive}" > "${archive}.sha256"
+          fi
+          cat "${archive}.sha256"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: sokuryu-${{ matrix.target }}
+          path: |
+            sokuryu-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz
+            sokuryu-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Assemble SHA256SUMS, Render Packages & Release
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RUSTFLAGS: "-Dwarnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve release and r2r versions
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_R2R_VERSION: ${{ inputs.r2r_version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            version="${INPUT_VERSION:-}"
+            version="${version#v}"
+          fi
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid SemVer version: ${version}" >&2
+            exit 1
+          fi
+          r2r_version="${INPUT_R2R_VERSION:-0.2.0}"
+          r2r_version="${r2r_version#v}"
+          if [[ ! "${r2r_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid SemVer r2r_version: ${r2r_version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "r2r_version=${r2r_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built target tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sokuryu-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify per-target checksums and generate sorted SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            shopt -s nullglob
+            sums=(sokuryu-v*.tar.gz.sha256)
+            if [ "${#sums[@]}" -eq 0 ]; then
+              echo "ERROR: no per-target .tar.gz.sha256 artifacts found" >&2
+              exit 1
+            fi
+            for sumfile in "${sums[@]}"; do
+              sha256sum -c "$sumfile"
+            done
+            LC_ALL=C sha256sum sokuryu-v*.tar.gz | sort -k2,2 > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Install r2r toolchain (${{ steps.meta.outputs.r2r_version }})
+        shell: bash
+        env:
+          R2R_VERSION: ${{ steps.meta.outputs.r2r_version }}
+        run: |
+          set -euo pipefail
+          target="x86_64-unknown-linux-gnu"
+          archive="r2r-v${R2R_VERSION}-${target}.tar.gz"
+          base_url="https://github.com/rajangdavis/r2r/releases/download/v${R2R_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base_url}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
+          (
+            cd "${tmp}"
+            line="$(grep -E "[[:space:]]\*?${archive}$" SHA256SUMS || true)"
+            if [ -z "${line}" ]; then
+              echo "ERROR: ${archive} missing from r2r SHA256SUMS" >&2
+              exit 1
+            fi
+            printf '%s\n' "${line}" | sha256sum -c -
+            tar -xzf "${archive}"
+          )
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${tmp}/r2r-v${R2R_VERSION}-${target}/r2r" "${HOME}/.local/bin/r2r"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          "${HOME}/.local/bin/r2r" --version
+
+      - name: Compile sokuryu-pkg and render packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          r2r check packaging/render_packages.rbst
+          r2r build --emit-only packaging/render_packages.rbst -o build/sokuryu-pkg
+          if [ -f build/sokuryu-pkg/Cargo.lock ]; then
+            cargo test --locked --manifest-path build/sokuryu-pkg/Cargo.toml
+            cargo build --release --locked --manifest-path build/sokuryu-pkg/Cargo.toml
+          else
+            cargo test --manifest-path build/sokuryu-pkg/Cargo.toml
+            cargo build --release --manifest-path build/sokuryu-pkg/Cargo.toml
+          fi
+          ./build/sokuryu-pkg/target/release/sokuryu-pkg render-packages \
+            --version "${VERSION}" \
+            --checksums dist/SHA256SUMS \
+            --verify-cli-version \
+            --repo-root . \
+            --out dist/packages
+
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/packages/homebrew/Formula/sokuryu.rb
+          fi
+
+      - name: Upload rendered package manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/packages
+          if-no-files-found: error
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/sokuryu-v*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/sokuryu-v*.tar.gz
+            dist/SHA256SUMS
+          body: |
+            ## Install sokuryu v${{ steps.meta.outputs.version }}
+
+            ### Homebrew (macOS / Linux)
+            ```sh
+            brew install rajangdavis/tap/sokuryu
+            ```
+
+            ### Arch Linux / Omarchy (AUR)
+            ```sh
+            # Prebuilt binary
+            omarchy pkg aur add sokuryu-bin
+            # or: yay -S sokuryu-bin
+            ```
+
+            ### mise
+            ```sh
+            mise use -g github:rajangdavis/r2r github:rajangdavis/sokuryu
+            ```
+
+            Verify release artifacts with `SHA256SUMS` or GitHub Artifact Attestations (`gh attestation verify`).
+
+  publish-packages:
+    name: Publish Homebrew Tap & AUR Package
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download rendered package manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist/packages
+
+      - name: Download release tarballs and SHA256SUMS
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sokuryu-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download SHA256SUMS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: dist
+
+      - name: Verify SHA256SUMS against tarballs and rendered packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum -c SHA256SUMS
+          )
+          while read -r sha archive; do
+            if [ -z "$sha" ] || [ -z "$archive" ]; then continue; fi
+            if ! grep -q "$sha" dist/packages/homebrew/Formula/sokuryu.rb; then
+              echo "ERROR: Formula/sokuryu.rb missing verified SHA-256 for $archive ($sha)" >&2
+              exit 1
+            fi
+            case "$archive" in
+              *unknown-linux-gnu.tar.gz)
+                if ! grep -q "$sha" dist/packages/aur/sokuryu-bin/PKGBUILD; then
+                  echo "ERROR: aur/sokuryu-bin/PKGBUILD missing verified SHA-256 for $archive ($sha)" >&2
+                  exit 1
+                fi
+                if ! grep -q "$sha" dist/packages/aur/sokuryu-bin/.SRCINFO; then
+                  echo "ERROR: aur/sokuryu-bin/.SRCINFO missing verified SHA-256 for $archive ($sha)" >&2
+                  exit 1
+                fi
+                ;;
+            esac
+          done < dist/SHA256SUMS
+
+      - name: Publish Homebrew Formula to rajangdavis/homebrew-tap
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap push."
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/rajangdavis/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/packages/homebrew/Formula/sokuryu.rb tap/Formula/sokuryu.rb
+          cd tap
+          git config user.name "sokuryu-release-bot"
+          git config user.email "release@r2rkernel.org"
+          git add Formula/sokuryu.rb
+          if git diff --cached --quiet; then
+            echo "Formula/sokuryu.rb already up to date."
+          else
+            git commit -m "sokuryu ${VERSION}"
+            git push origin HEAD
+          fi
+
+      - name: Publish AUR package (sokuryu-bin)
+        if: vars.ENABLE_AUR_PUBLISH == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not configured; skipping AUR push."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+
+          rm -rf aur-sokuryu-bin
+          git clone "ssh://aur@aur.archlinux.org/sokuryu-bin.git" aur-sokuryu-bin
+          cp "dist/packages/aur/sokuryu-bin/PKGBUILD" "aur-sokuryu-bin/PKGBUILD"
+          cp "dist/packages/aur/sokuryu-bin/.SRCINFO" "aur-sokuryu-bin/.SRCINFO"
+          (
+            cd aur-sokuryu-bin
+            git config user.name "sokuryu-release-bot"
+            git config user.email "release@r2rkernel.org"
+            git add PKGBUILD .SRCINFO
+            if git diff --cached --quiet; then
+              echo "AUR sokuryu-bin already up to date."
+            else
+              git commit -m "sokuryu-bin ${VERSION}"
+              git push origin master
+            fi
+          )

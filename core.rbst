@@ -1,0 +1,54 @@
+# Sokuryu Auth: the shared authorization kernel for the CLI and the MCP server.
+# Pure #![no_std] policy: scopes are bit flags, predicates are total and pure.
+core "auth_core", version: "0.1.0" do
+  set :profile, :no_std_core
+  set :rust, :none
+
+  bitflags :Scope do
+    flag :read, 0
+    flag :write, 1
+    flag :admin, 2
+    flag :mcp, 3
+  end
+
+  fn :scope_contains, returns: :bool do
+    param :granted, :i64
+    param :required, :i64
+    body do |granted, required|
+      (granted & required) == required
+    end
+  end
+
+  fn :scope_union, returns: :i64 do
+    param :left, :i64
+    param :right, :i64
+    body do |left, right|
+      left | right
+    end
+  end
+
+  fn :epoch_accepts, returns: :bool do
+    param :token_epoch, :i64
+    param :current_epoch, :i64
+    param :accept_previous, :bool
+    body do |token_epoch, current_epoch, accept_previous|
+      token_epoch == current_epoch || (accept_previous && token_epoch + 1 == current_epoch)
+    end
+  end
+
+  fn :token_fresh, returns: :bool do
+    param :expires_at, :i64
+    param :now, :i64
+    body do |expires_at, now|
+      expires_at > now
+    end
+  end
+
+  fn :rate_limit_ok, returns: :bool do
+    param :tokens, :i64
+    param :cost, :i64
+    body do |tokens, cost|
+      tokens >= cost
+    end
+  end
+end

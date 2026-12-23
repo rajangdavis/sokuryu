@@ -1,0 +1,193 @@
+fragment dsl: :shared do
+  embed_file "assets/bindings/sanitizer.rbst.tmpl", as: :bind_sanitizer_rbst
+  embed_file "assets/bindings/onebox.rbst.tmpl", as: :bind_onebox_rbst
+  embed_file "assets/bindings/onebox_rt.rs.tmpl", as: :bind_onebox_rt_rs
+  embed_file "assets/bindings/gzip.rbst.tmpl", as: :bind_gzip_rbst
+  embed_file "assets/bindings/gzip_rt.rs.tmpl", as: :bind_gzip_rt_rs
+  embed_file "assets/bindings/http.rbst.tmpl", as: :bind_http_rbst
+  embed_file "assets/bindings/webhook_hmac.rbst.tmpl", as: :bind_webhook_hmac_rbst
+  embed_file "assets/bindings/webhook_hmac_rt.rs.tmpl", as: :bind_webhook_hmac_rt_rs
+  embed_file "assets/bindings/custom.rbst.tmpl", as: :bind_custom_rbst
+  embed_file "assets/bindings/custom_rt.rs.tmpl", as: :bind_custom_rt_rs
+  # Catalog and verbatim templates for vetted Stage V0 opt-in Rust bindings and roadmap packages.
+  module BindingsCatalog
+    extend self
+
+    #: () -> Array[String]
+    def verified_slugs
+      ["sanitizer", "onebox", "gzip", "http", "webhook_hmac"]
+    end
+
+    #: () -> Array[String]
+    def roadmap_slugs
+      [
+        "markdown", "search", "mail_codec", "image", "archive",
+        "diff", "cron", "graphql_edge", "redis", "sidekiq_bridge",
+        "oidc", "saml", "totp", "csv", "pdf",
+        "highlight", "graphql", "local_cache", "rate_limit", "event_bus"
+      ]
+    end
+
+    #: () -> Array[String]
+    def all_slugs
+      verified_slugs.concat(roadmap_slugs)
+    end
+
+    #: (String) -> bool
+    def verified?(slug)
+      verified_slugs.include?(slug)
+    end
+
+    #: (String) -> bool
+    def roadmap?(slug)
+      roadmap_slugs.include?(slug)
+    end
+
+    #: (String) -> String
+    def tier_of(slug)
+      case slug
+      when "sanitizer", "gzip" then "Tier 0"
+      when "http" then "Tier 1"
+      when "onebox" then "Tier 2"
+      when "webhook_hmac" then "Tier 5"
+      when "markdown", "search", "mail_codec", "image", "archive",
+           "diff", "cron", "graphql_edge", "redis", "sidekiq_bridge"
+        "Tier 1-2"
+      when "oidc", "saml", "totp", "csv", "pdf",
+           "highlight", "graphql", "local_cache", "rate_limit", "event_bus"
+        "Tier 3-5"
+      else ""
+      end
+    end
+
+    #: (String) -> String
+    def status_of(slug)
+      return "verified" if verified?(slug)
+      return "roadmap" if roadmap?(slug)
+      "unknown"
+    end
+
+    #: (String) -> String
+    def crates_of(slug)
+      case slug
+      when "sanitizer" then "ammonia 4.2"
+      when "onebox" then "scraper 0.20, ipnet 2.12"
+      when "gzip" then "flate2 1.1"
+      when "http" then "reqwest 0.12"
+      when "webhook_hmac" then "hmac 0.12, sha2 0.10, subtle 2.6, hex 0.4"
+      when "markdown" then "comrak + ammonia"
+      when "search" then "tantivy"
+      when "mail_codec" then "mail-parser + mail-builder + mail-send"
+      when "image" then "image + fast_image_resize"
+      when "archive" then "tar + zip"
+      when "diff" then "similar"
+      when "cron" then "croner"
+      when "graphql_edge" then "async-graphql-parser"
+      when "redis", "sidekiq_bridge" then "redis"
+      when "oidc" then "openidconnect + jsonwebtoken"
+      when "saml" then "saml-rs"
+      when "totp" then "totp-rs"
+      when "csv" then "csv + rust_xlsxwriter + calamine"
+      when "pdf" then "typst"
+      when "highlight" then "syntect"
+      when "graphql" then "async-graphql"
+      when "local_cache" then "moka"
+      when "rate_limit" then "governor"
+      when "event_bus" then "async-nats + lapin + krafka"
+      else ""
+      end
+    end
+
+    #: (String) -> String
+    def summary_of(slug)
+      case slug
+      when "sanitizer" then "HTML sanitization via ammonia"
+      when "onebox" then "SSRF-guarded OpenGraph metadata extractor"
+      when "gzip" then "Gzip compress/decompress for byte payloads"
+      when "http" then "Pooled async HTTPS client with rustls"
+      when "webhook_hmac" then "Constant-time HMAC-SHA256 signing & verification"
+      when "markdown" then "CommonMark/GFM rendering with sanitized HTML output"
+      when "search" then "Full-text BM25 indexing and search"
+      when "mail_codec" then "MIME email parsing, building, and SMTP transport"
+      when "image" then "Image decoding, thumbnails, and WebP/AVIF encoding"
+      when "archive" then "Streaming tar and zip archive extraction/packing"
+      when "diff" then "Line and word diff computation"
+      when "cron" then "Cron expression parsing and next-run scheduling"
+      when "graphql_edge" then "GraphQL query lexing and AST validation"
+      when "redis" then "Typed Redis client commands and pub/sub"
+      when "sidekiq_bridge" then "Sidekiq-compatible Redis job queue bridge"
+      when "oidc" then "OpenID Connect discovery, PKCE, and JWT verification"
+      when "saml" then "SAML 2.0 assertion validation for enterprise SSO"
+      when "totp" then "RFC 6238 TOTP MFA provisioning and verification"
+      when "csv" then "Streaming CSV, XLSX export, and workbook import"
+      when "pdf" then "Typst-backed PDF rendering from structured data"
+      when "highlight" then "Syntax highlighting for code blocks"
+      when "graphql" then "Compiled GraphQL schema and resolver runtime"
+      when "local_cache" then "Bounded concurrent in-memory TTL cache"
+      when "rate_limit" then "GCRA token-bucket rate limiter"
+      when "event_bus" then "NATS, AMQP, and Kafka event stream bridges"
+      else ""
+      end
+    end
+
+    #: (String) -> String
+    def usage_of(slug)
+      case slug
+      when "sanitizer" then "Sanitizer.clean(html)"
+      when "onebox" then "Onebox.extract(host, html)"
+      when "gzip" then "Gzip.compress(data) / Gzip.decompress(data)"
+      when "http" then "Http.get(url)"
+      when "webhook_hmac" then "WebhookHmac.sign_hex(secret, payload) / WebhookHmac.verify(secret, payload, sig_hex)"
+      else ""
+      end
+    end
+
+    #: (String) -> String
+    def rt_file_of(slug)
+      case slug
+      when "onebox" then "onebox_rt.rs"
+      when "gzip" then "gzip_rt.rs"
+      when "webhook_hmac" then "webhook_hmac_rt.rs"
+      else ""
+      end
+    end
+
+    #: (String) -> String
+    def render_rbst(slug)
+      case slug
+      when "sanitizer" then embed(:bind_sanitizer_rbst)
+      when "onebox" then embed(:bind_onebox_rbst)
+      when "gzip" then embed(:bind_gzip_rbst)
+      when "http" then embed(:bind_http_rbst)
+      when "webhook_hmac" then embed(:bind_webhook_hmac_rbst)
+      else
+        raise("no verified template for integration '#{slug}'")
+      end
+    end
+
+    #: (String) -> String
+    def render_rt_rs(slug)
+      case slug
+      when "onebox" then embed(:bind_onebox_rt_rs)
+      when "gzip" then embed(:bind_gzip_rt_rs)
+      when "webhook_hmac" then embed(:bind_webhook_hmac_rt_rs)
+      else
+        ""
+      end
+    end
+
+    #: (String, String, Array[String]) -> String
+    def render_custom_rbst(pascal_name, snake_name, crate_lines)
+      crates_block = crate_lines.empty? ? "" : "#{crate_lines.join("\n")}\n"
+      embed(:bind_custom_rbst)
+        .gsub("{{PASCAL}}", pascal_name)
+        .gsub("{{CRATES}}", crates_block)
+        .gsub("{{SNAKE}}", snake_name)
+    end
+
+    #: (String) -> String
+    def render_custom_rt_rs(_snake_name)
+      embed(:bind_custom_rt_rs)
+    end
+  end
+end

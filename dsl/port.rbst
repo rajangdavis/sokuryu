@@ -1,0 +1,304 @@
+fragment dsl: :shared do
+  # Read a legacy Rails or Laravel checkout and describe how to port it.
+  module Port
+    extend self
+
+    # Inspect a legacy Rails or Laravel checkout and return a text or JSON report.
+    #: (String, String, String) -> String
+    def inspect(substrate, dir, format)
+      sub = substrate.strip.downcase
+      raise("unsupported port substrate '#{substrate.strip}'; expected rails or laravel") unless %w[rails laravel].include?(sub)
+      fmt = format.strip.downcase
+      raise("unsupported format '#{format.strip}'; expected text or json") unless %w[text json].include?(fmt)
+      raise("port directory contains a NUL byte") if dir.include?("\u0000")
+      root = dir.strip.empty? ? "." : dir.strip
+      raise("port directory '#{root}' does not exist") unless Fs.exists?(root)
+      raise("port directory '#{root}' is not a directory") unless Fs.is_dir?(root)
+      canon_root = Fs.canonicalize(root).ok || root
+      inv = sub == "rails" ? PortRails.analyze(canon_root) : PortLaravel.analyze(canon_root)
+      root_name = Path.file_name(canon_root) || Path.file_name(root) || ""
+      ranking = rank_roi(inv)
+      starter = starter_rbst(inv, root_name)
+      warnings = boundary_warnings(inv, ranking)
+      fmt == "json" ? render_json(root, inv, ranking, starter, warnings) : render_text(root, inv, ranking, starter, warnings)
+    end
+
+    # "My-Shop"! 2026" -> "my_shop_2026"; "99shop" -> "app_99shop".
+    def sanitize_app_name(raw)
+      slug = raw.downcase.gsub(/[^a-z0-9]+/, "_").sub(/\A_+/, "").sub(/_+\z/, "")
+      slug = (slug[0, 48] || "").sub(/_+\z/, "")
+      return "legacy_app" if slug.empty?
+      slug.match?(/\A[0-9]/) ? "app_#{slug}" : slug
+    end
+
+    # Terminal-safe display text: control bytes become \xNN, everything else stays.
+    def sanitize_inline(input)
+      input.chars.map { |ch|
+        esc = Json.escape(ch)
+        case esc
+        when "\\n" then "\\x0a"
+        when "\\r" then "\\x0d"
+        when "\\t" then "\\x09"
+        when "\\b" then "\\x08"
+        when "\\f" then "\\x0c"
+        when "\\\"", "\\\\" then ch
+        else
+          esc.length == 6 && esc.start_with?("\\u00") ? "\\x#{esc[4, 2] || ""}" : (ch == "\u007f" ? "\\x7f" : ch)
+        end
+      }.join("")
+    end
+
+    def defer_name?(name)
+      text = name.downcase
+      %w[admin devise filament activeadmin cable reverb livewire webhook billing oauth passport graphql].any? { |word| text.include?(word) }
+    end
+
+    def destructive_get?(route)
+      %w[/logout /sign_out /sign-out /destroy /delete].any? { |word| route.include?(word) }
+    end
+
+    def api_or_health?(route)
+      route.include?("/api") || route.include?("/health") || route.include?("/status") || route == "get /up" || route.end_with?("/up")
+    end
+
+    # Cheapest first: static leaves, then parameterized, then CRUD.
+    def route_kind(route)
+      text = route.downcase
+      param = text.include?(":") || text.include?("{")
+      return "defer" if defer_name?(route)
+      return "crud" if !text.start_with?("get ")
+      return "destructive" if destructive_get?(text)
+      return "api" if !param && api_or_health?(text)
+      return "static" if !param
+      "parameterized"
+    end
+
+    # Keep the first item per name, preserving order.
+    def uniq_by_name(items)
+      kept = []
+      items.each do |item|
+        next if kept.any? { |seen| seen.name == item.name }
+        kept << item
+      end
+      kept
+    end
+
+    def rank_roi(inv)
+      ranking = RoiRanking.new
+      inv.routes.each do |route|
+        case route_kind(route)
+        when "defer"
+          ranking.defer << RoiItem.new(name: route, reason: "admin/auth/realtime surface; keep behind proxy_fallback")
+        when "destructive"
+          ranking.medium << RoiItem.new(name: route, reason: "side-effecting GET route; convert or keep behind proxy_fallback")
+        when "api"
+          ranking.high << RoiItem.new(name: route, reason: "read-only API/health GET endpoint; stateless leaf, cheapest first slice")
+        when "static"
+          ranking.high << RoiItem.new(name: route, reason: "stateless static GET leaf; low-risk early slice")
+        when "parameterized"
+          ranking.medium << RoiItem.new(name: route, reason: "parameterized GET route; needs record lookup, migrate after static leaves")
+        else
+          ranking.medium << RoiItem.new(name: route, reason: "standard CRUD/mutating route; migrate after leaf GETs")
+        end
+      end
+      inv.models.each do |model|
+        if defer_name?(model)
+          ranking.defer << RoiItem.new(name: model, reason: "admin/realtime model; keep behind proxy_fallback")
+        else
+          ranking.medium << RoiItem.new(name: model, reason: "CRUD model; standard persistence, migrate after read paths")
+        end
+      end
+      inv.controllers.each do |controller|
+        next if %w[application application_controller Controller].include?(controller)
+        if defer_name?(controller)
+          ranking.defer << RoiItem.new(name: controller, reason: "admin/realtime controller; keep behind proxy_fallback")
+        else
+          ranking.medium << RoiItem.new(name: controller, reason: "standard controller; migrate with its CRUD routes")
+        end
+      end
+      inv.dynamic.each do |flag|
+        ranking.defer << RoiItem.new(name: flag, reason: "dynamic metaprogramming; manual review or stay behind proxy_fallback")
+      end
+      ranking.high = uniq_by_name(ranking.high).take(8)
+      ranking.medium = uniq_by_name(ranking.medium).take(8)
+      ranking.defer = uniq_by_name(ranking.defer).take(10)
+      ranking
+    end
+
+    def session_directive(inv, app_name)
+      cookie_auth = inv.auth.include?("devise") || inv.auth.include?("cookie_session") || inv.auth.include?("warden")
+      if inv.substrate == "rails"
+        return "legacy_session :rails_cookie, cookie: \"_#{app_name}_session\"" if cookie_auth
+        return "legacy_session :rails8" if inv.auth.include?("rails8_native_auth")
+        return "# legacy_session: no shared-session auth detected; add :rails8 or :rails_cookie if needed" if inv.auth.empty?
+        return "# legacy_session: detected #{inv.auth.join(", ")} auth; keep behind proxy_fallback or configure auth do ... end"
+      end
+      return "legacy_session :laravel_sanctum" if inv.auth.include?("sanctum")
+      if !inv.auth.empty? || inv.frontend.include?("livewire")
+        return "# legacy_session: cookie-session/Breeze/Fortify/Livewire auth detected; stay behind proxy_fallback or use auth do ... end + OAuth/Sanctum tokens"
+      end
+      "# legacy_session: no Sanctum token auth detected; add :laravel_sanctum if using Sanctum Bearer tokens"
+    end
+
+    def starter_rbst(inv, root_name)
+      app = sanitize_app_name(root_name)
+      db = inv.database || "sqlite"
+      db_line = case db
+                when "postgres", "mysql" then "database :#{db}, env: \"DATABASE_URL\", existing_db: true"
+                else "database :sqlite, path: \"db/development.sqlite3\", env: \"DATABASE_PATH\", existing_db: true"
+                end
+      [
+        "# Sokuryu incremental migration starter for a legacy #{inv.substrate} app",
+        "application \"#{app}\", version: \"0.1.0\" do",
+        "  set :rust, :none",
+        "  #{db_line}",
+        "  proxy_fallback \"#{proxy_for(inv)}\"",
+        "  #{session_directive(inv, app)}",
+        "  get \"/up\" do",
+        "    render plain: \"ok\", status: :ok",
+        "  end",
+        "end"
+      ].join("\n")
+    end
+
+    def proxy_for(inv)
+      inv.substrate == "rails" ? "http://127.0.0.1:3000" : "http://127.0.0.1:8000"
+    end
+
+    # Boundary honesty: say what the inventory cannot promise.
+    def boundary_warnings(inv, ranking)
+      auth_engine = inv.auth.any? { |name| %w[devise passport fortify breeze].include?(name) }
+      edge = inv.containers.any? { |name| name.start_with?("mount") || name.start_with?("domain") }
+      msgs = []
+      if inv.skipped_files > 0
+        msgs << "#{inv.skipped_files} file(s) skipped (unreadable, symlink, or >2 MiB); inventory may be incomplete."
+      end
+      if inv.empty?
+        msgs << "No #{inv.substrate} application files detected in this directory; verify the path and substrate."
+      end
+      msgs = msgs.concat(inv.dynamic.map { |flag| "#{flag}: dynamic/runtime behavior may not map 1:1; review manually or keep behind proxy_fallback." })
+      msgs = msgs.concat(inv.containers.select { |name| name.start_with?("mount") || name.start_with?("domain") }.map { |name| "#{name}: engine/edge surface stays behind proxy_fallback until mapped explicitly." })
+      if auth_engine
+        msgs << "Auth engine detected (Devise/Breeze/Fortify/Passport); keep auth flows behind proxy_fallback or bridge sessions explicitly."
+      end
+      if !ranking.defer.empty?
+        msgs << "#{ranking.defer.length} defer surface(s): leave them behind proxy_fallback for the first slice."
+      end
+      clean = !inv.empty? && inv.skipped_files == 0 && inv.dynamic.empty? && !edge && !auth_engine
+      if clean
+        msgs << "No dynamic metaprogramming or mounted engines detected; still validate callbacks/observers before cutover."
+      end
+      msgs.uniq.take(12)
+    end
+
+    def list_or_none(items)
+      items.empty? ? "none detected" : items.map { |item| sanitize_inline(item) }.join(", ")
+    end
+
+    def verb_summary(inv)
+      verbs = inv.routes.map { |route| route.split(" ").first || "" }.uniq
+      return "none" if verbs.empty?
+      verbs.map { |verb|
+        hits = inv.routes.select { |route| (route.split(" ").first || "") == verb }.length
+        "#{sanitize_inline(verb.downcase)} #{hits}"
+      }.join(", ")
+    end
+
+    def section_lines(label, items)
+      return ["  #{label}: none"] if items.empty?
+      shown = items.take(20).map { |item| sanitize_inline(item) }.join(", ")
+      suffix = items.length > 20 ? ", ... (+#{items.length - 20} more)" : ""
+      ["  #{label} (#{items.length}): #{shown}#{suffix}"]
+    end
+
+    def inventory_lines(inv)
+      lines = section_lines("routes", inv.routes).concat(section_lines("resources", inv.resources))
+      lines = lines.concat(section_lines("containers", inv.containers)).concat(section_lines("tables", inv.tables))
+      lines = lines.concat(section_lines("models", inv.models)).concat(section_lines("controllers", inv.controllers))
+      lines = lines.concat(section_lines("requests", inv.requests)).concat(section_lines("jobs", inv.jobs))
+      lines = lines.concat(section_lines("mailers", inv.mailers)).concat(section_lines("channels", inv.channels))
+      lines = lines.concat(section_lines("events", inv.events)).concat(section_lines("policies", inv.policies))
+      lines.concat(section_lines("packs", inv.packs)).concat(section_lines("dynamic flags", inv.dynamic))
+    end
+
+    def roi_lines(items, label)
+      return ["  #{label}", "    - none"] if items.empty?
+      rows = items.map { |item| "    - #{sanitize_inline(item.name)} - #{sanitize_inline(item.reason)}" }
+      ["  #{label}"].concat(rows)
+    end
+
+    def json_strings(items)
+      Json.array(items.map { |item| Json.str(item) })
+    end
+
+    def json_roi(items)
+      Json.array(items.map { |item| Json.object([Json.kv("name", Json.str(item.name)), Json.kv("reason", Json.str(item.reason))]) })
+    end
+
+    def json_inventory(inv)
+      Json.object([
+        Json.kv("routes", json_strings(inv.routes)),
+        Json.kv("route_count", Json.int(inv.routes.length)),
+        Json.kv("resources", json_strings(inv.resources)),
+        Json.kv("containers", json_strings(inv.containers)),
+        Json.kv("tables", json_strings(inv.tables)),
+        Json.kv("migrations", Json.int(inv.migrations)),
+        Json.kv("models", json_strings(inv.models)),
+        Json.kv("controllers", json_strings(inv.controllers)),
+        Json.kv("requests", json_strings(inv.requests)),
+        Json.kv("views", Json.int(inv.views)),
+        Json.kv("jobs", json_strings(inv.jobs)),
+        Json.kv("mailers", json_strings(inv.mailers)),
+        Json.kv("channels", json_strings(inv.channels)),
+        Json.kv("events", json_strings(inv.events)),
+        Json.kv("policies", json_strings(inv.policies)),
+        Json.kv("packs", json_strings(inv.packs)),
+        Json.kv("signals", Json.object([
+          Json.kv("database", Json.opt_str(inv.database)),
+          Json.kv("auth", json_strings(inv.auth)),
+          Json.kv("queue", Json.opt_str(inv.queue)),
+          Json.kv("cache", Json.opt_str(inv.cache)),
+          Json.kv("frontend", json_strings(inv.frontend))
+        ])),
+        Json.kv("dynamic_flags", json_strings(inv.dynamic)),
+        Json.kv("skipped_files", Json.int(inv.skipped_files))
+      ])
+    end
+
+    def render_json(dir, inv, ranking, starter, warnings)
+      Json.object([
+        Json.kv("substrate", Json.str(inv.substrate)),
+        Json.kv("dir", Json.str(dir)),
+        Json.kv("inventory", json_inventory(inv)),
+        Json.kv("roi_ranking", Json.object([
+          Json.kv("high", json_roi(ranking.high)),
+          Json.kv("medium", json_roi(ranking.medium)),
+          Json.kv("defer", json_roi(ranking.defer))
+        ])),
+        Json.kv("starter_rbst", Json.str(starter)),
+        Json.kv("boundary_warnings", json_strings(warnings))
+      ])
+    end
+
+    def render_text(dir, inv, ranking, starter, warnings)
+      db = inv.database || "none detected"
+      queue = inv.queue || "none"
+      cache = inv.cache || "none"
+      lines = ["Port inspection: #{inv.substrate}", "Directory: #{sanitize_inline(dir)}", "", "Summary"]
+      lines = lines.concat(["  routes: #{inv.routes.length} (#{verb_summary(inv)})", "  tables: #{inv.tables.length} | migrations: #{inv.migrations} | models: #{inv.models.length} | controllers: #{inv.controllers.length} | views: #{inv.views}"])
+      lines = lines.concat(["  skipped files: #{inv.skipped_files}"]) if inv.skipped_files > 0
+      lines = lines.concat(["  packs: #{list_or_none(inv.packs)}"]) if !inv.packs.empty?
+      lines = lines.concat(["  database: #{db} | auth: #{list_or_none(inv.auth)} | queue: #{queue} | cache: #{cache}"])
+      lines = lines.concat(["  frontend: #{list_or_none(inv.frontend)}"]) if !inv.frontend.empty?
+      lines = lines.concat(["", "Inventory"]).concat(inventory_lines(inv))
+      lines = lines.concat(["", "ROI Ranking"])
+      lines = lines.concat(roi_lines(ranking.high, "High ROI")).concat(roi_lines(ranking.medium, "Medium ROI"))
+      lines = lines.concat(roi_lines(ranking.defer, "Low ROI / Defer"))
+      lines = lines.concat(["", "Starter .rbst"])
+      lines = lines.concat(starter.lines.map { |line| "  #{sanitize_inline(line)}" })
+      lines = lines.concat(["", "Boundary-Honesty Checklist"])
+      lines = lines.concat(warnings.map { |warning| "  - #{sanitize_inline(warning)}" })
+      lines.join("\n").rstrip
+    end
+  end
+end

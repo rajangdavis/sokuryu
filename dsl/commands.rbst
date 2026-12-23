@@ -1,0 +1,364 @@
+fragment dsl: :shared do
+  # Route collection: walk the app entrypoint plus mounted packs (depth <= 4).
+
+  helper :cmd_find_app, args: [:string], returns: :string do |root|
+    nested = Path.join(Path.join(root, "config"), "application.rbst")
+    direct = Path.join(root, "application.rbst")
+    if Fs.is_file?(nested)
+      nested
+    elsif Fs.is_file?(direct)
+      direct
+    else
+      raise("no config/application.rbst under #{root}")
+    end
+  end
+
+  helper :cmd_trim_lead, args: [:string, :string], returns: :string do |s, ch|
+    cs = s.chars
+    n = cs.length
+    i = (0...n).find { |j| (cs[j] || "") != ch }
+    if i.nil?
+      ""
+    else
+      s[i || 0, n] || ""
+    end
+  end
+
+  helper :cmd_trim_trail, args: [:string, :string], returns: :string do |s, ch|
+    cs = s.chars
+    n = cs.length
+    last = (0...n).reduce(-1) { |acc, j| (cs[j] || "") != ch ? j : acc }
+    if last < 0
+      ""
+    else
+      s[0, last + 1] || ""
+    end
+  end
+
+  helper :cmd_pack_name, args: [:string], returns: :string do |sym|
+    t = cmd_trim_trail(cmd_trim_lead(sym.strip, ":"), ",")
+    cmd_trim_trail(cmd_trim_lead(t, '"'), '"')
+  end
+
+  helper :cmd_first_quoted, args: [:string], returns: :"string?" do |text|
+    q = text.index('"')
+    if q.nil?
+      nil
+    else
+      qi = q || 0
+      rest = text[qi + 1, text.length] || ""
+      e = rest.index('"')
+      if e.nil?
+        nil
+      else
+        rest[0, e || 0] || ""
+      end
+    end
+  end
+
+  helper :cmd_is_ident_char, args: [:string], returns: :bool do |c|
+    c.length == 1 && "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".include?(c)
+  end
+
+  helper :cmd_is_ident, args: [:string], returns: :bool do |name|
+    name.chars.all? { |c| cmd_is_ident_char(c) }
+  end
+
+  helper :cmd_is_method, args: [:string], returns: :bool do |first|
+    ["get", "post", "put", "patch", "delete", "head", "options"].include?(first)
+  end
+
+  helper :cmd_field, args: [:string, :i64], returns: :string do |entry, i|
+    parts = entry.split("\t")
+    parts[i] || ""
+  end
+
+  helper :cmd_state, args: [:string, :i64, :string_list], returns: :string_list do |pack, depth, recs|
+    ["#{pack}", "#{depth}"].concat(recs)
+  end
+
+  helper :cmd_rest, args: [:string, :string, :bool], returns: :string_list do |pack, name, collection|
+    base = "/#{name}"
+    member = collection ? "#{base}/:id" : "#{base}"
+    [
+      "R\t#{pack}\tGET\t#{base}",
+      "R\t#{pack}\tPOST\t#{base}",
+      "R\t#{pack}\tGET\t#{base}/new",
+      "R\t#{pack}\tGET\t#{base}/edit",
+      "R\t#{pack}\tGET\t#{member}",
+      "R\t#{pack}\tPATCH\t#{member}",
+      "R\t#{pack}\tPUT\t#{member}",
+      "R\t#{pack}\tDELETE\t#{member}",
+    ]
+  end
+
+  helper :cmd_join_mount_path, args: [:string, :string], returns: :string do |prefix, path|
+    p = cmd_trim_trail(prefix, "/")
+    rel = path.start_with?("/") ? path : "/#{path}"
+    if p.empty?
+      rel
+    elsif rel == "/"
+      p
+    else
+      "#{p}#{rel}"
+    end
+  end
+
+  helper :cmd_pad7, args: [:string], returns: :string do |m|
+    if m.length >= 7
+      m
+    else
+      "#{m}       "[0, 7] || m
+    end
+  end
+
+  helper :cmd_scan_path_route, args: [:string, :i64, :string_list, :string, :string], returns: :string_list do |pack, depth, recs, line, method|
+    idx = line.index("path:")
+    if idx.nil?
+      cmd_state(pack, depth, recs)
+    else
+      p = cmd_first_quoted(line[idx || 0, line.length] || "")
+      if p.nil?
+        cmd_state(pack, depth, recs)
+      else
+        cmd_state(pack, depth, recs).append("R\t#{pack}\t#{method}\t#{p || ""}")
+      end
+    end
+  end
+
+  helper :cmd_route, args: [:string, :i64, :string_list, :string, :string_list, :string], returns: :string_list do |pack, depth, recs, line, parts, first|
+    if cmd_is_method(first)
+      p = cmd_first_quoted(line)
+      if p.nil?
+        cmd_state(pack, depth, recs)
+      else
+        cmd_state(pack, depth, recs).append("R\t#{pack}\t#{first.upcase}\t#{p || ""}")
+      end
+    elsif first == "channel"
+      cmd_scan_path_route(pack, depth, recs, line, "SSE")
+    elsif first == "webhook"
+      cmd_scan_path_route(pack, depth, recs, line, "WEBHOOK")
+    elsif first == "resources" || first == "resource"
+      name = cmd_trim_trail(cmd_trim_lead(parts[1] || "", ":"), ",")
+      if name.empty? || !cmd_is_ident(name)
+        cmd_state(pack, depth, recs)
+      else
+        cmd_state(pack, depth, recs).concat(cmd_rest(pack, name, first == "resources"))
+      end
+    else
+      cmd_state(pack, depth, recs)
+    end
+  end
+
+  helper :cmd_scan_body, args: [:string, :i64, :string_list, :string, :string_list, :string], returns: :string_list do |pack, depth, recs, line, parts, first|
+    if pack.empty?
+      cmd_route(pack, depth, recs, line, parts, first)
+    elsif line.end_with?(" do") || line.include?(" do |")
+      cmd_route(pack, depth + 1, recs, line, parts, first)
+    elsif line == "end" || line.start_with?("end ")
+      d = depth - 1
+      if d <= 0
+        cmd_state("", 0, recs)
+      else
+        cmd_state(pack, d, recs)
+      end
+    else
+      cmd_route(pack, depth, recs, line, parts, first)
+    end
+  end
+
+  helper :cmd_scan_stmt, args: [:string_list, :string], returns: :string_list do |acc, line|
+    pack = acc[0] || ""
+    depth = (acc[1] || "0").to_i
+    recs = (2...acc.length).map { |i| acc[i] || "" }
+    parts = line.split
+    first = parts[0] || ""
+    pn = cmd_pack_name(parts[1] || "")
+    if first == "mount"
+      if pn.empty?
+        cmd_state(pack, depth, recs)
+      else
+        pref = cmd_first_quoted(line)
+        prefix = pref.nil? ? "#{pn}" : "#{pref || ""}"
+        cmd_state(pack, depth, recs).append("M\t#{pn}\t#{prefix}")
+      end
+    elsif first == "pack" && !pn.empty? && line.end_with?(" do")
+      cmd_state(pn, 1, recs)
+    else
+      cmd_scan_body(pack, depth, recs, line, parts, first)
+    end
+  end
+
+  helper :cmd_scan_use, args: [:string_list, :string, :string, :string], returns: :string_list do |acc, rest, base, root|
+    rel = cmd_first_quoted(rest)
+    if rel.nil?
+      acc
+    else
+      rs = rel || ""
+      candidate = Path.join(base, rs)
+      target = Fs.is_file?(candidate) ? candidate : Path.join(root, rs)
+      nb = Path.parent(target) || root
+      acc.append("F\t#{target}\t#{nb}")
+    end
+  end
+
+  helper :cmd_scan_line, args: [:string_list, :string, :string, :string], returns: :string_list do |acc, raw, base, root|
+    line = raw.strip
+    if line.empty? || line.start_with?("#")
+      acc
+    elsif line.start_with?("use_dsl ")
+      cmd_scan_use(acc, line[8, line.length] || "", base, root)
+    elsif line.start_with?("part ")
+      cmd_scan_use(acc, line[5, line.length] || "", base, root)
+    else
+      cmd_scan_stmt(acc, line)
+    end
+  end
+
+  helper :cmd_scan_lines, args: [:string, :string, :string], returns: :string_list do |text, base, root|
+    state = text.lines.reduce(["", "0"]) { |acc, raw| cmd_scan_line(acc, raw, base, root) }
+    (2...state.length).map { |i| state[i] || "" }
+  end
+
+  helper :cmd_scan_level, args: [:string, :string_list, :string_list], returns: :string_list do |root, files, known|
+    base_len = known.length
+    merged = files.reduce(known) { |state, entry|
+      path = cmd_field(entry, 1)
+      base = cmd_field(entry, 2)
+      if state.include?("V\t#{path}")
+        state
+      elsif Fs.is_file?(path)
+        text = Fs.read(path).unwrap_or("")
+        state.concat(["V\t#{path}"]).concat(cmd_scan_lines(text, base, root))
+      else
+        state.concat(["V\t#{path}"])
+      end
+    }
+    (base_len...merged.length).map { |i| merged[i] || "" }
+  end
+
+  helper :cmd_pending, args: [:string_list], returns: :string_list do |recs|
+    recs.select { |e| e.start_with?("F\t") }
+  end
+
+  helper :sokuryu_routes, args: [:string, :string], returns: :string do |dir, format|
+    root = dir
+    nested = Path.join(Path.join(root, "config"), "application.rbst")
+    direct = Path.join(root, "application.rbst")
+    app = if Fs.is_file?(nested)
+      nested
+    elsif Fs.is_file?(direct)
+      direct
+    else
+      cmd_find_entry(root, "")
+    end
+    text = Fs.read(app).unwrap_or_else { |e| raise("read #{app}: #{e}") }
+    base = Path.parent(app) || root
+    acc = ["V\t#{app}"].concat(cmd_scan_lines(text, base, root))
+    acc = acc.concat(cmd_scan_level(root, cmd_pending(acc), acc))
+    acc = acc.concat(cmd_scan_level(root, cmd_pending(acc), acc))
+    acc = acc.concat(cmd_scan_level(root, cmd_pending(acc), acc))
+    acc = acc.concat(cmd_scan_level(root, cmd_pending(acc), acc))
+    mounts = acc.select { |e| e.start_with?("M\t") }
+    pairs = acc.select { |e| e.start_with?("R\t") }.map { |e|
+      pk = cmd_field(e, 1)
+      m = mounts.reverse.find { |x| cmd_field(x, 1) == pk }
+      full = if m.nil?
+        cmd_field(e, 3)
+      else
+        cmd_join_mount_path(cmd_field(m || "", 2), cmd_field(e, 3))
+      end
+      "#{cmd_field(e, 2)}\t#{full}"
+    }.sort.dedup
+    if format == "json"
+      rows = pairs.map { |pair| "{\"method\":\"#{cmd_field(pair, 0)}\",\"path\":#{Json.str(cmd_field(pair, 1))}}" }
+      "{\"routes\":[#{rows.join(",")}]}"
+    elsif pairs.empty?
+      "no routes found"
+    else
+      pairs.map { |pair| "#{cmd_pad7(cmd_field(pair, 0))} #{cmd_field(pair, 1)}\n" }.join("")
+    end
+  end
+
+  helper :cmd_dev_env_law, args: [], returns: :bool do
+    raise("cmd_r2r_bin empty") if cmd_r2r_bin().empty?
+    tmp = Path.join(Env.temp_dir(), "sokuryu-dev-env-law-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}")
+    Fs.mkdir_p!(Path.join(tmp, "vetted"))
+    no_lock = cmd_dev_env(tmp, 4000, "0.0.0.0")
+    raise("missing PORT") unless no_lock.include?("PORT=4000")
+    raise("missing BIND") unless no_lock.include?("BIND=0.0.0.0")
+    raise("missing SOKURYU_ENV") unless no_lock.include?("SOKURYU_ENV=development")
+    raise("unexpected R2R_LOCK") unless no_lock.select { |p| p.start_with?("R2R_LOCK=") }.empty?
+    blank_bind = cmd_dev_env(tmp, 3000, "  ")
+    raise("unexpected blank BIND") unless blank_bind.select { |p| p.start_with?("BIND=") }.empty?
+    vetted_lock = Path.join(Path.join(tmp, "vetted"), "Cargo.lock")
+    Fs.write!(vetted_lock, "# lock\n")
+    with_lock = cmd_dev_env(tmp, 4000, "127.0.0.1")
+    if (Env.get("R2R_LOCK") || "").strip.empty?
+      raise("missing R2R_LOCK") unless with_lock.include?("R2R_LOCK=#{vetted_lock}")
+    end
+    Fs.remove_dir_all!(tmp)
+    true
+  end
+
+  helper :cmd_dx_law, args: [], returns: :bool do
+    raise("cmd_r2r_bin empty") if cmd_r2r_bin().empty?
+    raise("valid_rel? failed") unless McpVerify.valid_rel?("config/application.rbst") &&
+         !McpVerify.valid_rel?("../escape.rbst") &&
+         !McpVerify.valid_rel?("/abs.rbst") &&
+         !McpVerify.valid_rel?("notes.txt")
+    raise("valid_at? failed") unless McpVerify.valid_at?("12:5") &&
+         !McpVerify.valid_at?("") &&
+         !McpVerify.valid_at?("12") &&
+         !McpVerify.valid_at?("--flag")
+    raise("valid_format? failed") unless McpVerify.valid_format?("json") &&
+         McpVerify.valid_format?("text") &&
+         McpVerify.valid_format?("") &&
+         !McpVerify.valid_format?("xml")
+
+    tmp = Path.join(Env.temp_dir(), "sokuryu-dx-law-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}")
+    Fs.mkdir_p!(tmp)
+    sokuryu_new("dx_law", tmp, "sqlite", false)
+    app_dir = Path.join(tmp, "dx_law")
+    app_file = cmd_find_app(app_dir)
+
+    raise("resolve app_file") unless cmd_resolve_target(app_dir, "", true) == app_file
+    raise("resolve dir") unless cmd_resolve_target(app_dir, "", false) == app_dir
+    raise("resolve rel") unless cmd_resolve_target(app_dir, "config/application.rbst", false) == app_file
+
+    if !McpTools.r2r_bin.empty?
+      _gen_note = sokuryu_generate_cli("model", ["Note", "title:string"], app_dir)
+      models_dir = Path.join(Path.join(app_dir, "app"), "models")
+      note_path = Path.join(models_dir, "note.rbst")
+      raw_src = "model :Note do\nvalidates :title, presence: true\nend\n"
+      Fs.write!(note_path, raw_src)
+
+      mcp_stdout = McpVerify.format_rbst(app_dir, "app/models/note.rbst", false)
+      raise("mcp format stdout: #{mcp_stdout}") unless mcp_stdout.include?("  validates :title, presence: true")
+      raise("mcp format mutated disk") unless Fs.read!(note_path) == raw_src
+
+      cli_stdout = sokuryu_fmt(app_dir, "app/models/note.rbst", false, true)
+      raise("cli format stdout: #{cli_stdout}") unless cli_stdout.include?("  validates :title, presence: true")
+      raise("cli format mutated disk") unless Fs.read!(note_path) == raw_src
+
+      _formatted = sokuryu_fmt(app_dir, "app/models/note.rbst", false, false)
+      raise("cli format in-place: #{Fs.read!(note_path)}") unless Fs.read!(note_path).include?("  validates :title, presence: true")
+      _cli_check = sokuryu_fmt(app_dir, "app/models/note.rbst", true, false)
+      mcp_check = McpVerify.format_rbst(app_dir, "app/models/note.rbst", true)
+      raise("mcp check: #{mcp_check}") if mcp_check.empty?
+
+      cli_insp = sokuryu_inspect(app_dir, "", "1:1", "json", false)
+      mcp_insp = McpVerify.inspect_at(app_dir, "", "1:1", "json")
+      cli_cat = sokuryu_inspect(app_dir, "", "", "text", true)
+      raise("inspect mismatch: cli=#{cli_insp} mcp=#{mcp_insp} cat=#{cli_cat}") unless cli_insp.include?("{") && mcp_insp.include?("{") && !cli_cat.empty?
+
+      cli_exp = sokuryu_expand(app_dir, "", "1:1", "json")
+      mcp_exp = McpVerify.expand_block(app_dir, "", "1:1", "json")
+      cli_exp_txt = sokuryu_expand(app_dir, "", "", "text")
+      raise("expand mismatch: cli=#{cli_exp} mcp=#{mcp_exp} txt=#{cli_exp_txt}") unless cli_exp.include?("{") && mcp_exp.include?("{") && !cli_exp_txt.empty?
+    end
+
+    Fs.remove_dir_all!(tmp)
+    true
+  end
+end

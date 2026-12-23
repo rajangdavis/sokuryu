@@ -1,0 +1,144 @@
+fragment dsl: :shared do
+  helper :rt_trim_char, args: [:string, :string], returns: :string do |s, ch|
+    cs = s.chars
+    n = cs.length
+    first_i = (0...n).find { |i| (cs[i] || "") != ch }
+    if first_i.nil?
+      ""
+    else
+      start = first_i || 0
+      last_i = (0...n).reduce(start) { |acc, i| (cs[i] || "") != ch ? i : acc }
+      s[start, last_i - start + 1] || ""
+    end
+  end
+
+  helper :rt_snake, args: [:string], returns: :string do |name|
+    state = name.chars.reduce(["", "0"]) { |acc, c|
+      out = acc[0] || ""
+      prev = acc[1] || "0"
+      if c.match?(/^[A-Za-z0-9]$/)
+        need_u = c.match?(/^[A-Z]$/) && prev == "1"
+        next_out = need_u ? "#{out}_#{c.downcase}" : "#{out}#{c.downcase}"
+        next_prev = c.match?(/^[a-z0-9]$/) ? "1" : "0"
+        [next_out, next_prev]
+      elsif !out.end_with?("_")
+        ["#{out}_", "0"]
+      else
+        [out, prev]
+      end
+    }
+    rt_trim_char(state[0] || "", "_")
+  end
+
+  helper :rt_trim_quotes, args: [:string], returns: :string do |raw|
+    rt_trim_char(raw.strip, "\"")
+  end
+
+  helper :rt_ensure_app, args: [:string], returns: :string do |root|
+    nested = Path.join(Path.join(root, "config"), "application.rbst")
+    path = Fs.is_file?(nested) ? nested : Path.join(root, "application.rbst")
+    unless Fs.is_file?(path)
+      raise("no config/application.rbst under #{root}")
+    end
+    path
+  end
+
+  helper :rt_find_path, args: [:string_list], returns: :"string?" do |items|
+    items.map { |raw|
+      item = rt_trim_quotes(raw)
+      if item.start_with?("path:")
+        val = rt_trim_quotes(item[5, item.length] || "")
+        val.start_with?("/") ? val : ""
+      elsif item.start_with?("/")
+        item
+      else
+        ""
+      end
+    }.find { |p| !p.empty? }
+  end
+
+  helper :rt_insert_once, args: [:string, :string, :string], returns: :bool do |path, line, prefix|
+    text = Fs.read!(path)
+    lines = text.lines
+    return false if lines.any? { |existing| existing.lstrip.start_with?(prefix) }
+    n = lines.length
+    end_idx = (0...n).reduce(-1) { |acc, i| (lines[i] || "").strip == "end" ? i : acc }
+    if end_idx < 0
+      raise("#{path} has no closing end")
+    end
+    head = (0...end_idx).map { |i| lines[i] || "" }
+    tail = (end_idx...n).map { |i| lines[i] || "" }
+    updated = head.append("  #{line}").concat(tail).join("\n")
+    Fs.write!(path, "#{updated}\n")
+    true
+  end
+
+  helper :rt_status, args: [:string, :string, :string, :string], returns: :string do |verb, kind, name, detail|
+    "#{verb} #{kind} :#{name} (#{detail})\nrun 'r2r check config/application.rbst'"
+  end
+
+  helper :sokuryu_generate_channel_cli, args: [:string_list, :string], returns: :string do |items, dir|
+    unless Fs.is_dir?(dir)
+      raise("#{dir} is not an application directory")
+    end
+    path = rt_ensure_app(dir)
+    raw_name = items.first || ""
+    rest = (1...items.length).map { |i| items[i] || "" }
+    snaked = rt_snake(raw_name.strip.empty? ? "events" : raw_name)
+    name = snaked.empty? ? "events" : snaked
+    route = rt_find_path(rest) || (name.include?("room") ? "/events/:room" : "/events/#{name}")
+    auth = rest.any? { |raw|
+      t = raw.strip
+      t == "authenticated" || t == "auth:authenticated" || t == "auth:true" || t == "auth:required"
+    }
+    base_line = "channel :#{name}, path: \"#{route}\", keep_alive_secs: 15, buffer: 64"
+    line = auth ? "#{base_line}, auth: :authenticated" : base_line
+    fresh = rt_insert_once(path, line, "channel :#{name},")
+    verb = fresh ? "generated" : "kept existing"
+    rt_status(verb, "channel", name, route)
+  end
+
+  helper :sokuryu_generate_web_push_cli, args: [:string_list, :string], returns: :string do |items, dir|
+    unless Fs.is_dir?(dir)
+      raise("#{dir} is not an application directory")
+    end
+    path = rt_ensure_app(dir)
+    subject = items.map { |raw|
+      item = rt_trim_quotes(raw)
+      cand = item.start_with?("subject:") ? rt_trim_quotes(item[8, item.length] || "") : item
+      (cand.start_with?("mailto:") || cand.start_with?("https://")) ? cand : ""
+    }.find { |s| !s.empty? } || "mailto:ops@example.com"
+    line = "web_push subject: \"#{subject}\", public_key_env: \"VAPID_PUBLIC_KEY\", private_key_env: \"VAPID_PRIVATE_KEY\", ttl_secs: 3600"
+    fresh = rt_insert_once(path, line, "web_push ")
+    verb = fresh ? "generated" : "kept existing"
+    rt_status(verb, "web_push", "vapid", subject)
+  end
+
+  helper :sokuryu_generate_webhook_cli, args: [:string_list, :string], returns: :string do |items, dir|
+    unless Fs.is_dir?(dir)
+      raise("#{dir} is not an application directory")
+    end
+    path = rt_ensure_app(dir)
+    raw_name = items.first || ""
+    rest = (1...items.length).map { |i| items[i] || "" }
+    name = rt_snake(raw_name)
+    if name.empty?
+      raise("webhook requires a non-empty snake_case name")
+    end
+    upper = name.upcase
+    outbound = rest.any? { |raw|
+      t = raw.strip
+      t == "outbound" || t == "--outbound" || t == "direction:outbound"
+    }
+    route = rt_find_path(rest) || "/webhooks/#{name}"
+    line = if outbound
+      "webhook :#{name}, url_env: \"#{upper}_WEBHOOK_URL\", secret_env: \"#{upper}_WEBHOOK_SECRET\", timeout_secs: 10"
+    else
+      "webhook :#{name}, path: \"#{route}\", secret_env: \"#{upper}_WEBHOOK_SECRET\", tolerance_secs: 300"
+    end
+    detail = outbound ? "outbound" : route
+    fresh = rt_insert_once(path, line, "webhook :#{name},")
+    verb = fresh ? "generated" : "kept existing"
+    rt_status(verb, "webhook", name, detail)
+  end
+end

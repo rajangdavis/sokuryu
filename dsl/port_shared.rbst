@@ -1,0 +1,210 @@
+fragment dsl: :shared do
+  # Shared port-inspection vocabulary: inventory structs plus the filesystem,
+  # declaration, and ranking helpers used by the Rails and Laravel inspectors.
+
+  struct :Inventory do
+    field :substrate, :string
+    field :routes, :string_list
+    field :resources, :string_list
+    field :containers, :string_list
+    field :tables, :string_list
+    field :migrations, :i64
+    field :models, :string_list
+    field :controllers, :string_list
+    field :requests, :string_list
+    field :views, :i64
+    field :jobs, :string_list
+    field :mailers, :string_list
+    field :channels, :string_list
+    field :events, :string_list
+    field :policies, :string_list
+    field :packs, :string_list
+    field :database, :"string?"
+    field :auth, :string_list
+    field :queue, :"string?"
+    field :cache, :"string?"
+    field :frontend, :string_list
+    field :dynamic, :string_list
+    field :skipped_files, :i64
+
+    # True when the checkout yielded no portable inventory at all.
+    def empty?
+      routes.empty? && resources.empty? && containers.empty? && tables.empty? &&
+        models.empty? && controllers.empty? && requests.empty? && jobs.empty? &&
+        mailers.empty? && channels.empty? && events.empty? && policies.empty? &&
+        packs.empty? && auth.empty? && frontend.empty? && dynamic.empty? &&
+        migrations == 0 && views == 0 && database.nil? && queue.nil? && cache.nil?
+    end
+  end
+
+  struct :ReadOutcome do
+    field :status, :string
+    field :content, :string
+
+    def ok?
+      status == "ok"
+    end
+
+    def skipped?
+      status == "skipped"
+    end
+  end
+
+  struct :WalkResult do
+    field :files, :string_list
+    field :skipped, :i64
+
+    def empty?
+      files.empty?
+    end
+  end
+
+  struct :WalkState do
+    field :frontier, :string_list
+    field :files, :string_list
+    field :skipped, :i64
+  end
+
+  struct :RoiItem do
+    field :name, :string
+    field :reason, :string
+  end
+
+  struct :RoiRanking do
+    field :high, [:RoiItem]
+    field :medium, [:RoiItem]
+    field :defer, [:RoiItem]
+  end
+
+  module PortShared
+    extend self
+
+    # Directories excluded from recursive walks: VCS, dependencies, build output.
+    def skip_dir?(name)
+      %w[.git node_modules vendor target build tmp log storage public .bundle].include?(name)
+    end
+
+    # Read a repo-relative text file, refusing symlinks, escapes, and huge files.
+    #: (String, String) -> ReadOutcome
+    def read_text(canon_root, rel)
+      full = Path.join(canon_root, rel)
+      return ReadOutcome.new(status: "skipped") if Fs.is_symlink?(full)
+      return ReadOutcome.new(status: "missing") unless Fs.exists?(full)
+      return ReadOutcome.new(status: "skipped") unless Fs.is_file?(full)
+      canon = Fs.canonicalize(full).ok || ""
+      return ReadOutcome.new(status: "skipped") if canon.empty? || !Path.starts_with?(canon, canon_root)
+      size = Fs.file_size(full).ok || 2_097_153
+      return ReadOutcome.new(status: "skipped") if size > 2_097_152
+      text = Fs.read(full).ok
+      return ReadOutcome.new(status: "skipped") if text.nil?
+      ReadOutcome.new(status: "ok", content: text)
+    end
+
+    # Breadth-first file walk under rel_base, bounded by 32 levels and 4096 files.
+    #: (String, String, bool, String) -> WalkResult
+    def walk_files(canon_root, rel_base, recursive, ext)
+      base = Path.join(canon_root, rel_base)
+      return WalkResult.new(skipped: 1) if Fs.is_symlink?(base)
+      return WalkResult.new unless Fs.is_dir?(base)
+      canon_base = Fs.canonicalize(base).ok || ""
+      return WalkResult.new(skipped: 1) if canon_base.empty? || !Path.starts_with?(canon_base, canon_root)
+      state = WalkState.new(frontier: [rel_base])
+      (0...32).each do |_depth|
+        break if state.frontier.empty?
+        dirs = state.frontier
+        state.frontier = []
+        dirs.each do |rel_dir|
+          if state.files.length >= 4096
+            state.skipped += 1
+            state.frontier = []
+            break
+          end
+          entries = Fs.read_dir(Path.join(canon_root, rel_dir))
+          if entries.err?
+            state.skipped += 1
+            next
+          end
+          (entries.ok || []).each do |name|
+            if state.files.length >= 4096
+              state.skipped += 1
+              state.frontier = []
+              break
+            end
+            rel_child = rel_dir.empty? ? name : "#{rel_dir}/#{name}"
+            full = Path.join(canon_root, rel_child)
+            if Fs.is_symlink?(full)
+              state.skipped += 1
+              next
+            end
+            if Fs.is_dir?(full)
+              next if !recursive || skip_dir?(name)
+              canon = Fs.canonicalize(full).ok || ""
+              if Path.starts_with?(canon, canon_root)
+                state.frontier << rel_child
+              else
+                state.skipped += 1
+              end
+              next
+            end
+            if !Fs.is_file?(full)
+              state.skipped += 1
+              next
+            end
+            next if !ext.empty? && !rel_child.end_with?(ext)
+            size = Fs.file_size(full).ok || 2_097_153
+            if size > 2_097_152
+              state.skipped += 1
+            else
+              state.files << rel_child
+            end
+          end
+        end
+      end
+      WalkResult.new(files: state.files.sort, skipped: state.skipped)
+    end
+
+    # Append a value once, keeping inventories bounded to 200 entries.
+    def push_unique(list, val)
+      return list if list.length >= 200 || list.include?(val)
+      list.append(val)
+    end
+
+    # Unique file stems for a set of repo-relative paths, capped at 200.
+    def file_stems(paths)
+      paths.map { |p| Path.file_stem(p) }.compact.uniq.take(200)
+    end
+
+    # First quoted string on a line, or nil when no pair closes on that line.
+    def first_quoted(input)
+      quote = input[/["']/]
+      return nil if quote.nil?
+      start = input.index(quote)
+      return nil if start.nil?
+      rest = input[start + 1, input.length - start - 1]
+      return nil if rest.nil?
+      close = rest.index(quote)
+      return nil if close.nil?
+      close == 0 ? "" : rest[0, close]
+    end
+
+    # Join URL prefixes plus a tail into one path with a leading slash.
+    def join_prefix(prefixes, path)
+      parts = prefixes.map { |p| p.strip.sub(/\A\/+/, "").sub(/\/+\z/, "") }.reject { |p| p.empty? }
+      tail = path.strip.sub(/\A\/+/, "")
+      parts << tail if !tail.empty?
+      return "/" if parts.empty?
+      "/#{parts.join("/")}"
+    end
+
+    # First argument of a declaration line such as "resources :posts".
+    def decl_first_arg(line, prefix)
+      return nil unless line.start_with?(prefix)
+      rest = line.delete_prefix(prefix).strip.sub(/\A\(+/, "")
+      token = rest.sub(/[,)\s].*\z/, "")
+      return nil if token.empty? || token.end_with?(":")
+      cleaned = token.sub(/\A[:'"]+/, "").sub(/[:'"]+\z/, "")
+      return nil if cleaned.empty? || cleaned == "do"
+      cleaned
+    end
+  end
+end

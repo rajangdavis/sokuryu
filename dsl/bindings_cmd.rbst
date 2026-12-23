@@ -1,0 +1,477 @@
+fragment dsl: :shared do
+  struct :BindingCmdResult do
+    field :ok, :bool
+    field :message, :string
+  end
+
+  # CLI runtime for sokuryu integrations / add / remove / generate binding.
+  module BindingsCmd
+    extend self
+
+    #: (String) -> bool
+    def pure_mode_enabled?(src)
+      src.lines.any? do |raw|
+        t = raw.lstrip
+        if t.empty? || t.start_with?("#")
+          false
+        elsif !t.start_with?("set ") && !t.start_with?("set\t") && !t.start_with?("set(")
+          false
+        else
+          code = (t.split("#")[0] || "")
+          tokens = code.gsub("(", " ").gsub(")", " ").gsub(",", " ").split
+          tokens.length >= 3 && (tokens[0] || "") == "set" && (tokens[1] || "") == ":rust" && (tokens[2] || "") == ":none"
+        end
+      end
+    end
+
+    #: (String) -> bool
+    def valid_binding_input?(raw)
+      return false if raw.empty?
+      return false if raw.include?("/") || raw.include?("\\") || raw.include?("..") || raw.include?("\0")
+      raw.chars.all? { |c| GenHelpers.alnum?(c) || c == "_" || c == "-" }
+    end
+
+    #: (String) -> String
+    def parse_use_bindings_slug(raw)
+      t = raw.lstrip
+      return "" if t.empty? || t.start_with?("#")
+      return "" unless t.start_with?("use_bindings ") || t.start_with?("use_bindings\t") || t.start_with?("use_bindings(")
+      rest = (t.delete_prefix("use_bindings").split("#")[0] || "").strip
+      rest = rest.delete_prefix("(").strip if rest.start_with?("(")
+      return "" if rest.empty?
+      tok = (rest.split[0] || "").delete_suffix(",").delete_suffix(")").delete_suffix(",")
+      if tok.start_with?(":")
+        tok.delete_prefix(":")
+      elsif tok.start_with?("\"") && tok.length >= 2
+        q = tok[1, tok.length] || ""
+        idx = q.index("\"")
+        idx.nil? ? "" : (q[0, idx || 0] || "")
+      elsif tok.start_with?("'") && tok.length >= 2
+        q = tok[1, tok.length] || ""
+        idx = q.index("'")
+        idx.nil? ? "" : (q[0, idx || 0] || "")
+      else
+        ""
+      end
+    end
+
+    #: (String) -> Array[String]
+    def active_bindings(root)
+      path = GenHelpers.app_file(root)
+      return [] unless Fs.is_file?(path)
+      out = []
+      Fs.read!(path).lines.each do |raw|
+        slug = parse_use_bindings_slug(raw)
+        out << slug if !slug.empty? && !out.include?(slug)
+      end
+      out
+    end
+
+    #: (String) -> String
+    def policy_error(root)
+      app_file = GenHelpers.app_file(root)
+      return "no application manifest found in #{root}" unless Fs.is_file?(app_file)
+      src = Fs.read!(app_file)
+      if pure_mode_enabled?(src)
+        "refused: #{app_file} sets 'set :rust, :none' (strict zero-Rust audit mode); remove that directive to enable opt-in Rust bindings"
+      else
+        ""
+      end
+    end
+
+    #: (String) -> bool
+    def ensure_bindings_allowed!(root)
+      err = policy_error(root)
+      raise(err) unless err.empty?
+      true
+    end
+
+    #: (String, String) -> bool
+    def add_use_bindings(root, slug)
+      return false if active_bindings(root).include?(slug)
+      path = GenHelpers.app_file(root)
+      text = Fs.read!(path)
+      lines = text.lines
+      anchor = -1
+      do_at = -1
+      lines.each_with_index do |line, i|
+        t = line.lstrip
+        next if t.start_with?("#")
+        if t.start_with?("use_bindings ") || t.start_with?("use_bindings(") || t.start_with?("use_dsl ") ||
+           t.start_with?("schema ") || t.start_with?("migrations ") || t.start_with?("database ")
+          anchor = i
+        end
+        do_at = i if do_at < 0 && t.include?(" do")
+      end
+      at = anchor >= 0 ? anchor + 1 : (do_at >= 0 ? do_at + 1 : lines.length)
+      head = lines.take(at)
+      tail = lines.drop(at)
+      updated = head.append("  use_bindings :#{slug}").concat(tail).join("\n")
+      Fs.write!(path, "#{updated}\n")
+      true
+    end
+
+    #: (String, String) -> bool
+    def remove_use_bindings(root, slug)
+      path = GenHelpers.app_file(root)
+      return false unless Fs.is_file?(path)
+      lines = Fs.read!(path).lines
+      kept = []
+      removed = false
+      lines.each do |raw|
+        if parse_use_bindings_slug(raw) == slug
+          removed = true
+        else
+          kept << raw
+        end
+      end
+      return false unless removed
+      Fs.write!(path, "#{kept.join("\n")}\n")
+      true
+    end
+
+    #: (String, String, String) -> String
+    def list(dir, format, status_filter)
+      raise("unknown format '#{format}' (expected text or json)") unless format == "text" || format == "json"
+      unless status_filter == "all" || status_filter == "verified" || status_filter == "roadmap"
+        raise("unknown status filter '#{status_filter}' (expected all, verified, or roadmap)")
+      end
+      dir_path = dir.strip.empty? ? "." : dir.strip
+      installed = Fs.is_dir?(dir_path) && Fs.is_file?(GenHelpers.app_file(dir_path)) ? active_bindings(dir_path) : []
+      slugs = if status_filter == "verified"
+        BindingsCatalog.verified_slugs
+      elsif status_filter == "roadmap"
+        BindingsCatalog.roadmap_slugs
+      else
+        BindingsCatalog.all_slugs
+      end
+
+      if format == "json"
+        entries = slugs.map do |slug|
+          st = BindingsCatalog.status_of(slug)
+          tier = BindingsCatalog.tier_of(slug)
+          crates = BindingsCatalog.crates_of(slug)
+          summary = BindingsCatalog.summary_of(slug)
+          usage = BindingsCatalog.usage_of(slug)
+          rt = BindingsCatalog.rt_file_of(slug)
+          inst = installed.include?(slug)
+          "{\"slug\":#{Json.str(slug)},\"status\":#{Json.str(st)},\"tier\":#{Json.str(tier)},\"crates\":#{Json.str(crates)},\"summary\":#{Json.str(summary)},\"usage\":#{Json.str(usage)},\"rt_file\":#{Json.str(rt)},\"installed\":#{inst}}"
+        end
+        return "{\"integrations\":[#{entries.join(",")}]}"
+      end
+
+      lines = ["Sokuryu opt-in Rust bindings (status=#{status_filter}):"]
+      slugs.each do |slug|
+        st = BindingsCatalog.status_of(slug)
+        tier = BindingsCatalog.tier_of(slug)
+        crates = BindingsCatalog.crates_of(slug)
+        summary = BindingsCatalog.summary_of(slug)
+        mark = installed.include?(slug) ? " [installed]" : ""
+        lines << "  #{slug} (#{st}, #{tier}, #{crates})#{mark} - #{summary}"
+      end
+      unless status_filter == "roadmap"
+        lines << ""
+        lines << "Install verified: sokuryu add <slug> | Custom: sokuryu generate binding <Name> [crate=ver]"
+      end
+      lines.join("\n")
+    end
+
+    #: (String, String, bool, bool) -> BindingCmdResult
+    def try_add(pkg, dir, force, no_wire)
+      raw = pkg.strip
+      if raw.empty?
+        return BindingCmdResult.new(ok: false, message: "integration package name is required (verified: sanitizer, onebox, gzip, http, webhook_hmac)")
+      end
+      unless valid_binding_input?(raw)
+        return BindingCmdResult.new(ok: false, message: "invalid integration name '#{pkg}' (path separators and punctuation are not allowed)")
+      end
+      slug = GenHelpers.snake(raw)
+      if slug.empty?
+        return BindingCmdResult.new(ok: false, message: "integration package name is required (verified: sanitizer, onebox, gzip, http, webhook_hmac)")
+      end
+      if BindingsCatalog.roadmap?(slug)
+        tier = BindingsCatalog.tier_of(slug)
+        crates = BindingsCatalog.crates_of(slug)
+        return BindingCmdResult.new(ok: false, message: "integration '#{slug}' (#{tier}, #{crates}) is on the roadmap (not yet vetted in this release); verified now: sanitizer, onebox, gzip, http, webhook_hmac — or scaffold a custom binding with 'sokuryu generate binding #{GenHelpers.camel(slug)}'")
+      end
+      unless BindingsCatalog.verified?(slug)
+        return BindingCmdResult.new(ok: false, message: "unknown integration '#{slug}' (verified: sanitizer, onebox, gzip, http, webhook_hmac; or scaffold a custom binding with 'sokuryu generate binding #{GenHelpers.camel(slug)}')")
+      end
+      root = GenHelpers.workspace(dir)
+      unless no_wire
+        perr = policy_error(root)
+        return BindingCmdResult.new(ok: false, message: perr) unless perr.empty?
+      end
+
+      bdir = Path.join(root, "bindings")
+      rbst_rel = "bindings/#{slug}.rbst"
+      rbst_path = Path.join(bdir, "#{slug}.rbst")
+      rbst_body = BindingsCatalog.render_rbst(slug)
+      rt_name = BindingsCatalog.rt_file_of(slug)
+      rt_rel = rt_name.empty? ? "" : "bindings/#{rt_name}"
+      rt_path = rt_name.empty? ? "" : Path.join(bdir, rt_name)
+      rt_body = rt_name.empty? ? "" : BindingsCatalog.render_rt_rs(slug)
+
+      if Fs.is_file?(rbst_path) && Fs.read!(rbst_path) != rbst_body && !force
+        return BindingCmdResult.new(ok: false, message: "#{rbst_path} already exists with local edits (re-run with --force to overwrite)")
+      end
+      if !rt_name.empty? && Fs.is_file?(rt_path) && Fs.read!(rt_path) != rt_body && !force
+        return BindingCmdResult.new(ok: false, message: "#{rt_path} already exists with local edits (re-run with --force to overwrite)")
+      end
+
+      file_notes = []
+      if Fs.is_file?(rbst_path) && Fs.read!(rbst_path) == rbst_body
+        file_notes << "unchanged #{rbst_rel}"
+      else
+        GenHelpers.write_file(rbst_path, rbst_body)
+        file_notes << "wrote #{rbst_rel}"
+      end
+      unless rt_name.empty?
+        if Fs.is_file?(rt_path) && Fs.read!(rt_path) == rt_body
+          file_notes << "unchanged #{rt_rel}"
+        else
+          GenHelpers.write_file(rt_path, rt_body)
+          file_notes << "wrote #{rt_rel}"
+        end
+      end
+
+      wire_note = if no_wire
+        "skipped wiring (--no-wire)"
+      elsif add_use_bindings(root, slug)
+        "wired use_bindings :#{slug}"
+      else
+        "already wired use_bindings :#{slug}"
+      end
+      usage = BindingsCatalog.usage_of(slug)
+      msg = "#{file_notes.join(", ")}; #{wire_note}\nusage: #{usage}\nrun 'r2r check config/application.rbst'"
+      BindingCmdResult.new(ok: true, message: msg)
+    end
+
+    #: (String, String, bool, bool) -> String
+    def add(pkg, dir, force, no_wire)
+      res = try_add(pkg, dir, force, no_wire)
+      raise(res.message) unless res.ok
+      res.message
+    end
+
+    #: (String, String) -> BindingCmdResult
+    def try_remove(pkg, dir)
+      raw = pkg.strip
+      unless valid_binding_input?(raw)
+        return BindingCmdResult.new(ok: false, message: "invalid binding name '#{pkg}' (expected snake_case identifier without path separators)")
+      end
+      slug = GenHelpers.snake(raw)
+      unless GenHelpers.valid_snake_ident?(slug)
+        return BindingCmdResult.new(ok: false, message: "invalid binding name '#{pkg}' (expected snake_case identifier)")
+      end
+      root = GenHelpers.workspace(dir)
+      unwired = Fs.is_file?(GenHelpers.app_file(root)) ? remove_use_bindings(root, slug) : false
+      bdir = Path.join(root, "bindings")
+      rbst_path = Path.join(bdir, "#{slug}.rbst")
+      rt_path = Path.join(bdir, "#{slug}_rt.rs")
+      removed = []
+      if Fs.is_file?(rbst_path)
+        Fs.remove_file!(rbst_path)
+        removed << "bindings/#{slug}.rbst"
+      end
+      if Fs.is_file?(rt_path)
+        Fs.remove_file!(rt_path)
+        removed << "bindings/#{slug}_rt.rs"
+      end
+      if !unwired && removed.empty?
+        return BindingCmdResult.new(ok: true, message: "integration '#{slug}' is not installed")
+      end
+      notes = []
+      notes << "unwired use_bindings :#{slug}" if unwired
+      notes << "removed #{removed.join(", ")}" unless removed.empty?
+      BindingCmdResult.new(ok: true, message: notes.join("; "))
+    end
+
+    #: (String, String) -> String
+    def remove(pkg, dir)
+      res = try_remove(pkg, dir)
+      raise(res.message) unless res.ok
+      res.message
+    end
+
+    #: (String) -> bool
+    def valid_crate_name?(name)
+      return false if name.empty?
+      name.chars.all? { |c| GenHelpers.lower_alnum?(c) || c == "_" || c == "-" }
+    end
+
+    #: (String) -> bool
+    def valid_crate_version?(ver)
+      return false if ver.empty?
+      ver.chars.all? { |c| GenHelpers.alnum?(c) || c == "." || c == "_" || c == "+" || c == "-" }
+    end
+
+    #: (String, String, Array[String]) -> BindingCmdResult
+    def try_generate_binding(dir, name, crate_specs)
+      raw = name.strip
+      unless valid_binding_input?(raw)
+        return BindingCmdResult.new(ok: false, message: "invalid binding name '#{name}' (expected identifier like Greeter or greeter without path separators)")
+      end
+      snake = GenHelpers.snake(raw)
+      unless GenHelpers.valid_snake_ident?(snake)
+        return BindingCmdResult.new(ok: false, message: "invalid binding name '#{name}' (expected identifier like Greeter or greeter)")
+      end
+      pascal = GenHelpers.camel(snake)
+      root = GenHelpers.workspace(dir)
+      perr = policy_error(root)
+      return BindingCmdResult.new(ok: false, message: perr) unless perr.empty?
+
+      crate_lines = []
+      crate_specs.each do |raw_spec|
+        spec = raw_spec.strip
+        next if spec.empty?
+        parts = spec.split("=")
+        c_name = (parts[0] || "").strip
+        c_ver = (parts[1] || "").strip
+        if parts.length != 2 || !valid_crate_name?(c_name) || !valid_crate_version?(c_ver)
+          return BindingCmdResult.new(ok: false, message: "invalid crate spec '#{raw_spec}' (expected name=version, e.g. ammonia=4.2)")
+        end
+        crate_lines << "  crate \"#{c_name}\", \"#{c_ver}\""
+      end
+
+      bdir = Path.join(root, "bindings")
+      rbst_rel = "bindings/#{snake}.rbst"
+      rt_rel = "bindings/#{snake}_rt.rs"
+      rbst_path = Path.join(bdir, "#{snake}.rbst")
+      rt_path = Path.join(bdir, "#{snake}_rt.rs")
+      if Fs.is_file?(rbst_path)
+        return BindingCmdResult.new(ok: false, message: "#{rbst_path} already exists (remove it first or edit in place)")
+      end
+      if Fs.is_file?(rt_path)
+        return BindingCmdResult.new(ok: false, message: "#{rt_path} already exists (remove it first or edit in place)")
+      end
+
+      GenHelpers.write_file(rbst_path, BindingsCatalog.render_custom_rbst(pascal, snake, crate_lines))
+      GenHelpers.write_file(rt_path, BindingsCatalog.render_custom_rt_rs(snake))
+      add_use_bindings(root, snake)
+      msg = "generated #{rbst_rel} and #{rt_rel}; wired use_bindings :#{snake}\nusage: #{pascal}.ping(\"world\")\nrun 'r2r check config/application.rbst'"
+      BindingCmdResult.new(ok: true, message: msg)
+    end
+
+    #: (String, String, Array[String]) -> String
+    def generate_binding(dir, name, crate_specs)
+      res = try_generate_binding(dir, name, crate_specs)
+      raise(res.message) unless res.ok
+      res.message
+    end
+
+    #: () -> bool
+    def run_laws
+      tmp = Path.join(Env.temp_dir(), "sokuryu-bindings-law-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}")
+      Fs.mkdir_p!(tmp)
+
+      # 1. Default app omits set :rust, :none; --pure includes it.
+      sokuryu_new_with_opts("opt_in_app", tmp, "sqlite", false, false)
+      sokuryu_new_with_opts("pure_app", tmp, "sqlite", false, true)
+      opt_dir = Path.join(tmp, "opt_in_app")
+      pure_dir = Path.join(tmp, "pure_app")
+      opt_src = Fs.read!(GenHelpers.app_file(opt_dir))
+      pure_src = Fs.read!(GenHelpers.app_file(pure_dir))
+      raise("default app must omit set :rust, :none") if pure_mode_enabled?(opt_src)
+      raise("pure app must include set :rust, :none") unless pure_mode_enabled?(pure_src)
+      raise("pure_mode_enabled? spacing") unless pure_mode_enabled?("  set  :rust , :none # strict\n")
+      raise("pure_mode_enabled? parens") unless pure_mode_enabled?("  set(:rust, :none)\n")
+      raise("pure_mode_enabled? parens spacing") unless pure_mode_enabled?("  set( :rust , :none ) # strict\n")
+      raise("pure_mode_enabled? prefix guard") if pure_mode_enabled?("  set_other(:rust, :none)\n")
+      raise("pure_mode_enabled? comment ignored") if pure_mode_enabled?("  # set :rust, :none\n")
+      raise("parse_use_bindings_slug parens") unless parse_use_bindings_slug("  use_bindings(:sanitizer)\n") == "sanitizer"
+      raise("readme missing integrations hint") unless Fs.read!(Path.join(opt_dir, "README.md")).include?("sokuryu integrations")
+
+      # 2. List works outside an app dir and filters cleanly.
+      no_app_dir = Path.join(tmp, "empty_dir")
+      Fs.mkdir_p!(no_app_dir)
+      list_txt = list(no_app_dir, "text", "all")
+      raise("list text missing sanitizer") unless list_txt.include?("sanitizer") && list_txt.include?("markdown")
+      list_ver = list(no_app_dir, "json", "verified")
+      raise("list verified json") unless list_ver.include?("\"sanitizer\"") && !list_ver.include?("\"markdown\"")
+      list_road = list(no_app_dir, "json", "roadmap")
+      raise("list roadmap json") unless list_road.include?("\"markdown\"") && !list_road.include?("\"sanitizer\"")
+
+      # 3. Pure mode fails closed on add and generate binding.
+      pure_add = try_add("sanitizer", pure_dir, false, false)
+      raise("pure add should refuse") if pure_add.ok || !pure_add.message.include?("set :rust, :none")
+      pure_gen = try_generate_binding(pure_dir, "Greeter", [])
+      raise("pure generate should refuse") if pure_gen.ok || !pure_gen.message.include?("set :rust, :none")
+
+      # 4. Roadmap, unknown, and path-traversal rejections.
+      road_res = try_add("markdown", opt_dir, false, false)
+      raise("roadmap should reject") if road_res.ok || !road_res.message.include?("roadmap")
+      unk_res = try_add("nope_pkg", opt_dir, false, false)
+      raise("unknown should reject") if unk_res.ok || !unk_res.message.include?("unknown integration")
+      trav_add = try_add("../sanitizer", opt_dir, false, false)
+      raise("traversal add should reject") if trav_add.ok || !trav_add.message.include?("invalid integration name")
+      slash_add = try_add("foo/bar", opt_dir, false, false)
+      raise("slash add should reject") if slash_add.ok || !slash_add.message.include?("invalid integration name")
+      trav_gen = try_generate_binding(opt_dir, "../escape", [])
+      raise("traversal generate should reject") if trav_gen.ok || !trav_gen.message.include?("invalid binding name")
+      slash_gen = try_generate_binding(opt_dir, "foo/bar", [])
+      raise("slash generate should reject") if slash_gen.ok || !slash_gen.message.include?("invalid binding name")
+
+      # 5. All 5 verified Stage V0 packages add, stay idempotent, detect conflicts, and honor --force / --no-wire.
+      BindingsCatalog.verified_slugs.each do |slug|
+        r = try_add(slug, opt_dir, false, false)
+        raise("add #{slug} failed: #{r.message}") unless r.ok
+        rbst_p = Path.join(Path.join(opt_dir, "bindings"), "#{slug}.rbst")
+        raise("missing #{rbst_p}") unless Fs.is_file?(rbst_p)
+        rt_name = BindingsCatalog.rt_file_of(slug)
+        unless rt_name.empty?
+          rt_p = Path.join(Path.join(opt_dir, "bindings"), rt_name)
+          raise("missing #{rt_p}") unless Fs.is_file?(rt_p)
+        end
+      end
+      raise("active_bindings count") unless active_bindings(opt_dir).length == 5
+      inst_json = list(opt_dir, "json", "verified")
+      raise("installed json") unless inst_json.include?("\"installed\":true")
+      inst_txt = list(opt_dir, "text", "verified")
+      raise("installed text") unless inst_txt.include?("[installed]")
+
+      idem = try_add("sanitizer", opt_dir, false, false)
+      raise("idempotent add") unless idem.ok && idem.message.include?("unchanged") && idem.message.include?("already wired")
+      san_p = Path.join(Path.join(opt_dir, "bindings"), "sanitizer.rbst")
+      Fs.write!(san_p, "#{Fs.read!(san_p)}# local edit\n")
+      conflict = try_add("sanitizer", opt_dir, false, false)
+      raise("conflict should refuse") if conflict.ok || !conflict.message.include?("--force")
+      forced = try_add("sanitizer", opt_dir, true, false)
+      raise("force should overwrite") unless forced.ok && !Fs.read!(san_p).include?("# local edit")
+
+      nw_dir = Path.join(tmp, "nowire_app")
+      Fs.mkdir_p!(nw_dir)
+      nw_res = try_add("gzip", nw_dir, false, true)
+      raise("no-wire add failed: #{nw_res.message}") unless nw_res.ok && Fs.is_file?(Path.join(Path.join(nw_dir, "bindings"), "gzip.rbst"))
+
+      # 6. Custom binding generation + bad spec + overwrite refusal.
+      bad_spec = try_generate_binding(opt_dir, "Greeter", ["bad_spec"])
+      raise("bad spec should refuse") if bad_spec.ok || !bad_spec.message.include?("name=version")
+      gen_ok = try_generate_binding(opt_dir, "Greeter", ["itoa=1.0"])
+      raise("generate binding failed: #{gen_ok.message}") unless gen_ok.ok
+      gen_rbst = Fs.read!(Path.join(Path.join(opt_dir, "bindings"), "greeter.rbst"))
+      raise("custom crate line") unless gen_rbst.include?("crate \"itoa\", \"1.0\"") && gen_rbst.include?("module Greeter")
+      gen_dup = try_generate_binding(opt_dir, "Greeter", [])
+      raise("dup generate should refuse") if gen_dup.ok || !gen_dup.message.include?("already exists")
+
+      # 6b. Compiler oracle: r2r check validates all 5 Stage V0 + custom bindings.
+      if !McpTools.r2r_bin.empty?
+        chk = sokuryu_check(opt_dir, "")
+        raise("r2r check on wired bindings failed: #{chk}") if chk.strip.empty?
+      end
+
+      # 7. Remove + idempotency + invalid name.
+      bad_rm = try_remove("1bad", opt_dir)
+      raise("bad remove should refuse") if bad_rm.ok
+      trav_rm = try_remove("../sanitizer", opt_dir)
+      raise("traversal remove should refuse") if trav_rm.ok || !trav_rm.message.include?("invalid binding name")
+      rm_ok = try_remove("onebox", opt_dir)
+      raise("remove onebox failed") unless rm_ok.ok && !active_bindings(opt_dir).include?("onebox") && !Fs.is_file?(Path.join(Path.join(opt_dir, "bindings"), "onebox_rt.rs"))
+      rm_again = try_remove("onebox", opt_dir)
+      raise("idempotent remove") unless rm_again.ok && rm_again.message.include?("not installed")
+
+      Fs.remove_dir_all!(tmp)
+      true
+    end
+  end
+end

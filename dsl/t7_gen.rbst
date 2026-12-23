@@ -1,0 +1,327 @@
+fragment dsl: :shared do
+  # sokuryu generate pack|service|interactor|organizer: typed option parsing
+  # plus fragment emission with in-place pack manifest merges.
+
+  struct :PackOpts do
+    field :mount_at, :string
+    field :owns_tables, :string
+    field :depends_on, :string
+    field :exports, :string
+  end
+
+  struct :UnitField do
+    field :name, :string
+    field :ty, :string
+
+    # Reference to this input inside a generated default call: #{title}.
+    def call_ref
+      "#" + "{" + name + "}"
+    end
+  end
+
+  struct :UnitOpts do
+    field :pack, :string
+    field :exported, :bool
+    field :output, :string
+    field :transactional, :bool
+    field :steps, :string_list
+    field :fields, [:UnitField]
+  end
+
+  module T7Gen
+    extend self
+
+    # A pack manifest, its health route, mount point, and README.
+    #: (String, String, Array[String]) -> String
+    def generate_pack(root, name, items)
+      pack = GenHelpers.snake(name)
+      raise("invalid pack name '#{name}' (expected snake_case identifier)") unless GenHelpers.valid_snake_ident?(pack)
+      opts = parse_pack_options(items)
+      mount_at = opts.mount_at.empty? ? "/#{pack}" : opts.mount_at
+      owns = GenHelpers.split_csv(opts.owns_tables)
+      deps = GenHelpers.split_csv(opts.depends_on)
+      exps = GenHelpers.split_csv(opts.exports)
+      dir = Path.join(Path.join(root, "packs"), pack)
+      ["models", "services", "controllers", "views"].each { |sub| Fs.mkdir_p!(Path.join(dir, sub)) }
+      rel = "packs/#{pack}/pack.rbst"
+      pack_path = Path.join(dir, "pack.rbst")
+      created = false
+      if Fs.is_file?(pack_path)
+        merge_pack_manifest(pack_path, owns, deps, exps)
+      else
+        body = "pack :#{pack} do\n  owns_tables #{GenHelpers.format_sym_list(owns)}\n  depends_on #{GenHelpers.format_sym_list(deps)}\n  exports #{GenHelpers.format_sym_list(exps)}\n\n  get \"/health\" do\n    json({ pack: \"#{pack}\", ok: true })\n  end\nend\n"
+        GenHelpers.write_file(pack_path, body)
+        created = true
+      end
+      readme_path = Path.join(dir, "README.md")
+      unless Fs.is_file?(readme_path)
+        GenHelpers.write_file(readme_path, "# #{pack} Sokuryu Pack\n\nBoundary manifest: `#{rel}`\n\nWire into `config/application.rbst`:\n\n    use_dsl \"#{rel}\"\n    mount :#{pack}, at: \"#{mount_at}\"\n")
+      end
+      if Fs.is_file?(GenHelpers.app_file(root))
+        GenHelpers.add_use_dsl(root, rel)
+        ensure_pack_mount(root, pack, mount_at)
+      end
+      verb = created ? "generated" : "updated"
+      "#{verb} #{rel} (mounted at #{mount_at})\nrun 'r2r check config/application.rbst'"
+    end
+
+    #: (String, String, Array[String]) -> String
+    def generate_service(root, name, items)
+      generate_unit(root, "service", name, items)
+    end
+
+    #: (String, String, Array[String]) -> String
+    def generate_interactor(root, name, items)
+      generate_unit(root, "interactor", name, items)
+    end
+
+    #: (String, String, Array[String]) -> String
+    def generate_organizer(root, name, items)
+      generate_unit(root, "organizer", name, items)
+    end
+
+    # Shared service/interactor/organizer emission.
+    #: (String, String, String, Array[String]) -> String
+    def generate_unit(root, kind, name, items)
+      unit_name = symbol_name(name)
+      file_stem = GenHelpers.snake(name)
+      raise("#{kind} name must not be empty") if unit_name.empty? || file_stem.empty?
+      opts = parse_unit_options(kind, items)
+      raise("export:true requires pack:<pack_name>") if opts.exported && opts.pack.empty?
+      if kind == "organizer" && opts.steps.empty?
+        raise("organizer '#{unit_name}' requires at least one step (use steps:StepA,StepB or step:StepA)")
+      end
+      unit_fields = if kind != "organizer" && opts.fields.empty?
+        [UnitField.new(name: "payload", ty: "string")]
+      else
+        opts.fields
+      end
+      rel = opts.pack.empty? ? "app/services/#{file_stem}.rbst" : "packs/#{opts.pack}/services/#{file_stem}.rbst"
+      target = Path.join(root, rel)
+      decl_header = "#{kind} :#{unit_name}"
+      created = true
+      if Fs.is_file?(target) && GenHelpers.has_decl_prefix?(Fs.read(target).ok || "", decl_header)
+        created = false
+      else
+        GenHelpers.write_file(target, render_unit(kind, unit_name, opts.output, opts.transactional, opts.steps, unit_fields))
+      end
+      if Fs.is_file?(GenHelpers.app_file(root))
+        GenHelpers.add_use_dsl(root, rel)
+      end
+      export_note = ""
+      if opts.exported
+        pack_path = Path.join(Path.join(Path.join(root, "packs"), opts.pack), "pack.rbst")
+        unless Fs.is_file?(pack_path)
+          raise("cannot export :#{unit_name}: pack manifest #{pack_path} does not exist (run 'sokuryu generate pack #{opts.pack}' first)")
+        end
+        export_symbol(pack_path, unit_name)
+        export_note = " (exported in pack.rbst)"
+      end
+      action = created ? "generated" : "kept existing"
+      "#{action} #{kind} #{unit_name} at #{rel}#{export_note}\nrun 'r2r check config/application.rbst'"
+    end
+
+    # "My Pack" would camelize; "::Thing" trims to Thing; blank stays blank.
+    #: (String) -> String
+    def symbol_name(raw)
+      trimmed = raw.strip.sub(/\A:+/, "")
+      if trimmed.empty?
+        ""
+      elsif GenHelpers.upper?(trimmed[0, 1] || "") && trimmed.chars.all? { |c| GenHelpers.alnum?(c) }
+        trimmed
+      else
+        GenHelpers.camel(trimmed)
+      end
+    end
+
+    #: (String) -> String
+    def service_type(raw)
+      t = raw.strip
+      if t == "string" || t == "text" || t == "str" || t == "string?"
+        "string"
+      elsif t == "i64" || t == "int" || t == "integer"
+        "i64"
+      elsif t == "f64" || t == "float" || t == "double" || t == "decimal"
+        "f64"
+      elsif t == "bool" || t == "boolean"
+        "bool"
+      elsif t == "json" || t == "value" || t == "object" || t == "hash"
+        "json"
+      else
+        raise("unknown service type '#{t}' (expected string, i64/integer, f64/float, bool/boolean, or json)")
+      end
+    end
+
+    #: (String) -> bool
+    def unsafe_char?(c)
+      c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\"" || c == "\\"
+    end
+
+    #: (String, Array[String]) -> String
+    def merge_csv(existing, added)
+      merged = GenHelpers.split_csv(existing)
+      added.each { |sym| merged = GenHelpers.push_unique(merged, sym) }
+      merged.join(",")
+    end
+
+    #: (String) -> Array[String]
+    def table_syms(value)
+      tables = GenHelpers.split_csv(value).map { |entry|
+        table = GenHelpers.snake(entry)
+        raise("invalid table name '#{entry}' in owns_tables") unless GenHelpers.valid_snake_ident?(table)
+        table
+      }
+      tables.uniq
+    end
+
+    #: (String) -> Array[String]
+    def dep_syms(value)
+      deps = GenHelpers.split_csv(value).map { |entry|
+        dep = GenHelpers.snake(entry)
+        raise("invalid pack dependency '#{entry}' in depends_on") unless GenHelpers.valid_snake_ident?(dep)
+        dep
+      }
+      deps.uniq
+    end
+
+    #: (String) -> Array[String]
+    def export_syms(value)
+      syms = GenHelpers.split_csv(value).map { |entry|
+        sym = symbol_name(entry)
+        raise("invalid export symbol '#{entry}'") if sym.empty?
+        sym
+      }
+      syms.uniq
+    end
+
+    #: (Array[String]) -> PackOpts
+    def parse_pack_options(items)
+      opts = PackOpts.new
+      items.each do |raw|
+        item = raw.strip
+        next if item.empty?
+        idx = item.index(":")
+        raise("invalid pack option '#{item}' (expected owns_tables:a,b, depends_on:x, exports:Sym, or at:/prefix)") if idx.nil?
+        pos = idx || 0
+        key = (item[0, pos] || "").strip
+        value = item[(pos + 1), item.length] || ""
+        if key == "owns_tables" || key == "owns_table"
+          opts.owns_tables = merge_csv(opts.owns_tables, table_syms(value))
+        elsif key == "depends_on" || key == "depends"
+          opts.depends_on = merge_csv(opts.depends_on, dep_syms(value))
+        elsif key == "exports" || key == "export"
+          opts.exports = merge_csv(opts.exports, export_syms(value))
+        elsif key == "at" || key == "mount" || key == "prefix"
+          cleaned = value.strip
+          if cleaned.empty? || cleaned.chars.any? { |c| unsafe_char?(c) }
+            raise("invalid mount prefix '#{cleaned}'")
+          end
+          opts.mount_at = cleaned.start_with?("/") ? cleaned : "/#{cleaned}"
+        else
+          raise("unknown pack option '#{key}' (expected owns_tables, depends_on, exports, or at)")
+        end
+      end
+      opts
+    end
+
+    #: (String, Array[String]) -> UnitOpts
+    def parse_unit_options(kind, items)
+      opts = UnitOpts.new(output: "string")
+      items.each do |raw|
+        item = raw.strip
+        next if item.empty?
+        idx = item.index(":")
+        raise("option '#{item}' must use key:value or field:type syntax") if idx.nil?
+        pos = idx || 0
+        key = (item[0, pos] || "").strip
+        value = (item[(pos + 1), item.length] || "").strip
+        if key == "pack"
+          pack = GenHelpers.snake(value)
+          raise("invalid pack name '#{value}'") unless GenHelpers.valid_snake_ident?(pack)
+          opts.pack = pack
+        elsif key == "export"
+          opts.exported = GenHelpers.parse_bool_flag(value, "export")
+        elsif key == "output"
+          opts.output = service_type(value)
+        elsif key == "transactional"
+          raise("transactional is only supported for organizer, not #{kind}") if kind != "organizer"
+          opts.transactional = GenHelpers.parse_bool_flag(value, "transactional")
+        elsif key == "step" || key == "steps"
+          raise("step/steps is only supported for organizer, not #{kind}") if kind != "organizer"
+          GenHelpers.split_csv(value).each do |entry|
+            step = symbol_name(entry)
+            raise("invalid step name '#{entry}'") if step.empty?
+            opts.steps = GenHelpers.push_unique(opts.steps, step)
+          end
+        else
+          fname = GenHelpers.snake(key)
+          raise("invalid input field name '#{key}'") unless GenHelpers.valid_snake_ident?(fname)
+          ty = service_type(value)
+          unless opts.fields.any? { |field| field.name == fname }
+            opts.fields = opts.fields.concat([UnitField.new(name: fname, ty: ty)])
+          end
+        end
+      end
+      opts
+    end
+
+    #: (String, String, String, bool, Array[String], Array[UnitField]) -> String
+    def render_unit(kind, unit_name, output, transactional, steps, fields)
+      body = ""
+      fields.each { |field| body += "    input :#{field.name}, :#{field.ty}\n" }
+      body += "    output :#{output}\n"
+      if kind == "organizer"
+        body += "    transactional true\n" if transactional
+        steps.each { |step| body += "    step :#{step}\n" }
+      else
+        body += "    call do\n      #{default_call(unit_name, output, fields)}\n    end\n"
+      end
+      "fragment dsl: :web do\n  #{kind} :#{unit_name} do\n#{body}  end\nend\n"
+    end
+
+    #: (String, String, Array[UnitField]) -> String
+    def default_call(unit_name, output, fields)
+      if output == "i64"
+        found = fields.find { |field| field.ty == "i64" } || UnitField.new
+        found.name.empty? ? "0" : found.name
+      elsif output == "f64"
+        found = fields.find { |field| field.ty == "f64" } || UnitField.new
+        found.name.empty? ? "0.0" : found.name
+      elsif output == "bool"
+        found = fields.find { |field| field.ty == "bool" } || UnitField.new
+        found.name.empty? ? "true" : found.name
+      elsif fields.empty?
+        "\"#{unit_name}\""
+      else
+        refs = fields.map { |field| field.call_ref }
+        "\"#{unit_name}(#{refs.join(", ")})\""
+      end
+    end
+
+    #: (String, String, String) -> bool
+    def ensure_pack_mount(root, pack, mount_at)
+      path = GenHelpers.app_file(root)
+      text = Fs.read!(path)
+      if GenHelpers.has_decl_prefix?(text, "mount :#{pack}")
+        false
+      else
+        GenHelpers.write_file(path, GenHelpers.insert_before_end(text, "  mount :#{pack}, at: \"#{mount_at}\"\n"))
+      end
+    end
+
+    #: (String, Array[String], Array[String], Array[String]) -> bool
+    def merge_pack_manifest(pack_path, owns, deps, exps)
+      text = Fs.read!(pack_path)
+      merged = owns.empty? ? text : GenHelpers.merge_sym_list_directive(text, "owns_tables", owns)
+      merged = deps.empty? ? merged : GenHelpers.merge_sym_list_directive(merged, "depends_on", deps)
+      merged = exps.empty? ? merged : GenHelpers.merge_sym_list_directive(merged, "exports", exps)
+      GenHelpers.write_file(pack_path, merged)
+    end
+
+    #: (String, String) -> bool
+    def export_symbol(pack_path, sym)
+      text = Fs.read!(pack_path)
+      GenHelpers.write_file(pack_path, GenHelpers.merge_sym_list_directive(text, "exports", [sym]))
+    end
+  end
+end

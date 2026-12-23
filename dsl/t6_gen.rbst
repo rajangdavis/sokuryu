@@ -1,0 +1,231 @@
+fragment dsl: :shared do
+  helper :t6_cron_char_ok, args: [:string], returns: :bool do |c|
+    GenHelpers.alnum?(c) || c == " " || "*/,-?#".include?(c)
+  end
+
+  helper :t6_validate_cron, args: [:string], returns: :string do |expr|
+    fields = expr.split(" ").reject { |f| f.empty? }
+    if expr.empty? || fields.length != 5 || expr.chars.any? { |c| !t6_cron_char_ok(c) }
+      raise("invalid cron schedule '#{expr}' (expected 5 whitespace-separated fields, e.g. '0 3 * * *')")
+    end
+    expr
+  end
+
+  helper :t6_field_name, args: [:string], returns: :string do |entry|
+    idx = entry.index(":")
+    entry[0, idx || 0] || ""
+  end
+
+  helper :t6_field_ty, args: [:string], returns: :string do |entry|
+    idx = entry.index(":")
+    idx.nil? ? "" : (entry[(idx || 0) + 1, entry.length] || "")
+  end
+
+  helper :t6_insert_once, args: [:string, :string, :string], returns: :bool do |path, guard, block|
+    text = Fs.read!(path)
+    return false if GenHelpers.has_decl_prefix?(text, guard)
+    Fs.write!(path, GenHelpers.insert_before_end(text, block))
+    true
+  end
+
+  helper :t6_ensure_app_setting, args: [:string, :string, :string], returns: :bool do |path, setting, value|
+    text = Fs.read!(path)
+    return false if GenHelpers.has_decl_prefix?(text, "set :#{setting}")
+    lines = text.lines
+    n = lines.length
+    anchor = (0...n).reduce(-1) { |acc, i| (lines[i] || "").lstrip.start_with?("set :") ? i : acc }
+    at = if anchor >= 0
+      anchor + 1
+    else
+      do_idx = (0...n).find { |i| (lines[i] || "").include?(" do") }
+      do_idx.present? ? (do_idx || 0) + 1 : n
+    end
+    head = (0...at).map { |i| lines[i] || "" }
+    tail = (at...n).map { |i| lines[i] || "" }
+    Fs.write!(path, head.append("  set :#{setting}, #{value}").concat(tail).join("\n") + "\n")
+    true
+  end
+
+  helper :t6_ensure_jobs_file, args: [:string, :string], returns: :string do |root, backend|
+    dir = Path.join(root, "config")
+    Fs.mkdir_p!(dir)
+    path = Path.join(dir, "jobs.rbst")
+    unless Fs.is_file?(path)
+      app = GenHelpers.snake(Path.file_name(root) || "")
+      name = app.empty? ? "sokuryu_app" : app
+      GenHelpers.write_file(path, "jobs \"#{name}_jobs\", version: \"0.1.0\" do\n  set :rust, :none\n  set :backend, :#{backend}\n\nend\n")
+    end
+    path
+  end
+
+  helper :t6_job_args, args: [:string_list], returns: :string do |fields|
+    if fields.empty?
+      "    arg :payload, :string\n"
+    else
+      fields.map { |f| "    arg :#{t6_field_name(f)}, :#{GenHelpers.rust_ish(t6_field_ty(f))}\n" }.join("")
+    end
+  end
+
+  helper :t6_backend_arg, args: [:string, :string_list, :string], returns: :string do |name, items, fallback|
+    trimmed = name.strip
+    if !trimmed.empty?
+      trimmed
+    elsif items.empty?
+      fallback
+    else
+      (items[0] || "").strip
+    end
+  end
+
+  helper :t6_generate_job, args: [:string, :string, :string_list], returns: :string do |root, name, items|
+    job = GenHelpers.camel(name)
+    raise("job name must not be empty") if job.empty?
+    cron_expr = items.reduce("") { |acc, item|
+      if item.start_with?("cron:")
+        expr = (item[5, item.length] || "").strip
+        t6_validate_cron(expr)
+      else
+        acc
+      end
+    }
+    parsed = GenHelpers.parse_fields(items.reject { |item| item.start_with?("cron:") })
+    args = t6_job_args(parsed)
+    backend = GenHelpers.detect_backend(root)
+    jobs_path = t6_ensure_jobs_file(root, backend)
+    t6_insert_once(jobs_path, "job :#{job}", "  job :#{job}, queue: :default, retries: 3, effects: %i[io db_write] do\n#{args}  end\n")
+    app_path = GenHelpers.app_file(root)
+    if Fs.is_file?(app_path)
+      t6_ensure_app_setting(app_path, "jobs_backend", ":#{backend}")
+      t6_insert_once(app_path, "job :#{job}", "  job :#{job}, queue: :default, retries: 3 do\n#{args}  end\n")
+    end
+    base_note = "generated job #{job} in #{jobs_path} and config/application.rbst"
+    note = if cron_expr.empty?
+      base_note
+    else
+      cron_name = "#{job}Schedule"
+      cron_line = "  cron :#{cron_name}, schedule: \"#{cron_expr}\", job: :#{job}\n"
+      t6_insert_once(jobs_path, "cron :#{cron_name}", cron_line)
+      if Fs.is_file?(app_path)
+        t6_insert_once(app_path, "cron :#{cron_name}", cron_line)
+      end
+      "#{base_note} (with cron #{cron_name} '#{cron_expr}')"
+    end
+    "#{note}\nrun 'r2r check config/application.rbst'"
+  end
+
+  helper :t6_generate_cron, args: [:string, :string, :string_list], returns: :string do |root, name, items|
+    cron_name = GenHelpers.camel(name)
+    usage = "usage: sokuryu generate cron <Name> \"<schedule>\" <JobName>"
+    raise(usage) if cron_name.empty?
+    raise(usage) if items.length < 2
+    schedule = items[0] || ""
+    job_raw = items[1] || ""
+    t6_validate_cron(schedule)
+    job_name = GenHelpers.camel(job_raw)
+    raise("cron target job name must not be empty") if job_name.empty?
+    app_path = GenHelpers.app_file(root)
+    raise("no config/application.rbst under #{root}") unless Fs.is_file?(app_path)
+    backend = GenHelpers.detect_backend(root)
+    t6_ensure_app_setting(app_path, "jobs_backend", ":#{backend}")
+    line = "  cron :#{cron_name}, schedule: \"#{schedule}\", job: :#{job_name}\n"
+    inserted = t6_insert_once(app_path, "cron :#{cron_name}", line)
+    jobs_path = Path.join(Path.join(root, "config"), "jobs.rbst")
+    if Fs.is_file?(jobs_path) && GenHelpers.has_decl_prefix?(Fs.read(jobs_path).unwrap_or(""), "job :#{job_name}")
+      t6_insert_once(jobs_path, "cron :#{cron_name}", line)
+    end
+    if inserted
+      "generated cron #{cron_name} ('#{schedule}' -> #{job_name}) in #{app_path}\nrun 'r2r check config/application.rbst'"
+    else
+      "cron #{cron_name} already configured in #{app_path}"
+    end
+  end
+
+  helper :t6_generate_mailer, args: [:string, :string, :string_list], returns: :string do |root, name, items|
+    mailer = GenHelpers.camel(name)
+    raise("mailer name must not be empty") if mailer.empty?
+    parsed = GenHelpers.parse_fields(items)
+    extra = parsed.reject { |f| t6_field_name(f) == "to" }.map { |f| "      arg :#{t6_field_name(f)}, :#{GenHelpers.rust_ish(t6_field_ty(f))}\n" }.join("")
+    args = "      arg :to, :string\n#{extra}"
+    block = "  mailer :#{mailer}, from: \"no-reply@example.test\" do\n    mail :welcome, subject: \"Welcome!\", body: \"Hello from #{mailer}!\" do\n#{args}    end\n  end\n"
+    backend = GenHelpers.detect_backend(root)
+    jobs_path = t6_ensure_jobs_file(root, backend)
+    t6_insert_once(jobs_path, "mailer :#{mailer}", block)
+    app_path = GenHelpers.app_file(root)
+    if Fs.is_file?(app_path)
+      t6_ensure_app_setting(app_path, "jobs_backend", ":#{backend}")
+      t6_ensure_app_setting(app_path, "mail_transport", ":dev")
+      t6_insert_once(app_path, "mailer :#{mailer}", block)
+      t6_insert_once(app_path, "mail_inbox ", "  mail_inbox :dev\n")
+    end
+    "generated mailer #{mailer} (with dev mail_inbox) in #{jobs_path} and config/application.rbst\nrun 'r2r check config/application.rbst'"
+  end
+
+  helper :t6_generate_storage, args: [:string, :string, :string_list], returns: :string do |root, name, items|
+    backend = t6_backend_arg(name, items, "local")
+    decl = if backend == "local"
+      "  storage :local, root: \"storage\", max_bytes: 10_485_760\n"
+    elsif backend == "s3"
+      "  storage :s3, bucket_env: \"S3_BUCKET\", region_env: \"S3_REGION\", endpoint_env: \"S3_ENDPOINT\"\n"
+    elsif backend == "gcs"
+      "  storage :gcs, bucket_env: \"GCS_BUCKET\", endpoint_env: \"GCS_ENDPOINT\"\n"
+    else
+      raise("unknown storage backend '#{backend}' (expected local, s3, or gcs)")
+    end
+    app_path = GenHelpers.app_file(root)
+    raise("no config/application.rbst under #{root}") unless Fs.is_file?(app_path)
+    if t6_insert_once(app_path, "storage ", decl)
+      "configured storage :#{backend} in #{app_path}\nrun 'r2r check config/application.rbst'"
+    else
+      "storage already configured in #{app_path}"
+    end
+  end
+
+  helper :t6_generate_cache, args: [:string, :string, :string_list], returns: :string do |root, name, items|
+    backend = t6_backend_arg(name, items, GenHelpers.detect_backend(root))
+    decl = if backend == "memory"
+      "  cache :memory, default_ttl: 60, max_entries: 1024\n"
+    elsif backend == "sqlite"
+      "  cache :sqlite, default_ttl: 60\n"
+    elsif backend == "mysql"
+      "  cache :mysql, default_ttl: 60\n"
+    elsif backend == "postgres"
+      "  cache :postgres, default_ttl: 60\n"
+    else
+      raise("unknown cache backend '#{backend}' (expected memory, sqlite, mysql, or postgres)")
+    end
+    app_path = GenHelpers.app_file(root)
+    raise("no config/application.rbst under #{root}") unless Fs.is_file?(app_path)
+    if t6_insert_once(app_path, "cache ", decl)
+      "configured cache :#{backend} in #{app_path}\nrun 'r2r check config/application.rbst'"
+    else
+      "cache already configured in #{app_path}"
+    end
+  end
+
+  helper :t6_generate_telemetry, args: [:string, :string, :string_list], returns: :string do |root, name, items|
+    backend = name.strip.empty? ? "otel" : name.strip
+    wants_collector = backend == "collector" || items.any? { |raw| T7bOtelGen.collector_item?(raw) }
+    if backend != "otel" && backend != "collector"
+      raise("unknown telemetry backend '#{backend}' (expected otel or collector)")
+    end
+    if wants_collector
+      T7bOtelGen.generate_telemetry_collector(root, items)
+    else
+      t6_generate_telemetry_otel(root, name)
+    end
+  end
+
+  helper :t6_generate_telemetry_otel, args: [:string, :string], returns: :string do |root, name|
+    backend = name.strip.empty? ? "otel" : name.strip
+    raise("unknown telemetry backend '#{backend}' (expected otel)") if backend != "otel"
+    app_path = GenHelpers.app_file(root)
+    raise("no config/application.rbst under #{root}") unless Fs.is_file?(app_path)
+    app_name = GenHelpers.read_app_name(root)
+    decl = "  telemetry :otel, service: \"#{app_name}\", request_id: true\n"
+    if t6_insert_once(app_path, "telemetry ", decl)
+      "configured telemetry :otel (service '#{app_name}') in #{app_path}\nrun 'r2r check config/application.rbst'"
+    else
+      "telemetry already configured in #{app_path}"
+    end
+  end
+end

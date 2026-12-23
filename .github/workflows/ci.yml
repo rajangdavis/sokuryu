@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  R2R_VERSION: "0.2.0"
+  RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install r2r toolchain (${{ env.R2R_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="x86_64-unknown-linux-gnu"
+          archive="r2r-v${R2R_VERSION}-${target}.tar.gz"
+          base_url="https://github.com/rajangdavis/r2r/releases/download/v${R2R_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base_url}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
+          (
+            cd "${tmp}"
+            line="$(grep -E "[[:space:]]\*?${archive}$" SHA256SUMS || true)"
+            if [ -z "${line}" ]; then
+              echo "ERROR: ${archive} missing from r2r SHA256SUMS" >&2
+              exit 1
+            fi
+            printf '%s\n' "${line}" | sha256sum -c -
+            tar -xzf "${archive}"
+          )
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${tmp}/r2r-v${R2R_VERSION}-${target}/r2r" "${HOME}/.local/bin/r2r"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          "${HOME}/.local/bin/r2r" --version
+
+      - name: Enforce zero hand-written Rust
+        run: make check-zero-rs
+
+      - name: Fast .rbst type-checks
+        run: make check-fast
+
+      - name: Packaging check (laws, parity, and synthetic render)
+        run: make packaging-check
+
+      - name: Build and test composed crate
+        run: make test

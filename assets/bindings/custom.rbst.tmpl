@@ -1,0 +1,9 @@
+module {{PASCAL}}
+{{CRATES}}  rust_file "{{SNAKE}}_rt.rs", as: :{{SNAKE}}_rt
+
+  sig { params(name: String).returns(String) }
+  rust "{{SNAKE}}_rt::ping(name)"
+  def self.ping(name); end
+
+  example :ping, "sokuryu", expect: "hello, sokuryu"
+end

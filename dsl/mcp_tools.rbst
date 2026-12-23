@@ -1,0 +1,377 @@
+# Workspace schema and route inspection over .rbst sources.
+fragment dsl: :shared do
+  struct :SchemaScanState do
+    field :depth, :i64
+    field :kind, :string
+    field :name, :string
+  end
+
+  struct :RouteScope do
+    field :depth, :i64
+    field :prefix, :string
+  end
+
+  struct :RouteScanState do
+    field :depth, :i64
+    field :stack, [:RouteScope]
+  end
+
+  module McpTools
+    extend self
+
+    #: (String) -> bool
+    def whitespace?(c)
+      c == " " || c == "\t" || c == "\n" || c == "\r"
+    end
+
+    #: (String, String) -> String
+    def trim_left(s, ch)
+      cs = s.chars
+      n = cs.length
+      fi = (0...n).find { |i| (cs[i] || "") != ch }
+      fi.nil? ? "" : (s[fi || 0, n] || "")
+    end
+
+    #: (String, String) -> String
+    def trim_right(s, ch)
+      cs = s.chars
+      n = cs.length
+      li = (0...n).reduce(-1) { |acc, i| (cs[i] || "") != ch ? i : acc }
+      li < 0 ? "" : (s[0, li + 1] || "")
+    end
+
+    #: (String, String) -> String
+    def trim_chars(s, set)
+      cs = s.chars
+      n = cs.length
+      fi = (0...n).find { |i| !set.include?(cs[i] || "") }
+      return "" if fi.nil?
+      st = fi || 0
+      li = (0...n).reduce(st) { |acc, i| set.include?(cs[i] || "") ? acc : i }
+      s[st, li - st + 1] || ""
+    end
+
+    #: (String) -> String
+    def split_first(s)
+      norm = ""
+      s.chars.each do |c|
+        norm = (whitespace?(c) || c == ",") ? "#{norm}\t" : "#{norm}#{c}"
+      end
+      norm.split("\t").reject { |t| t.empty? }[0] || ""
+    end
+
+    #: (String) -> String
+    def strip_comment(line)
+      out = ""
+      in_str = false
+      prev = ""
+      line.chars.each do |c|
+        if c == "\"" && prev != "\\"
+          in_str = !in_str
+        elsif c == "#" && !in_str
+          break
+        end
+        out = "#{out}#{c}"
+        prev = c
+      end
+      out
+    end
+
+    #: (String) -> bool
+    def opens_block?(line)
+      line.end_with?(" do") || line.include?(" do |") || line == "do"
+    end
+
+    #: (String, Array[String]) -> String
+    def decl_name(line, prefixes)
+      prefixes.each do |p|
+        next unless line.start_with?(p)
+        rest = line[p.length, line.length] || ""
+        return trim_chars(split_first(rest.strip), ":\"'")
+      end
+      ""
+    end
+
+    #: (String, String) -> String
+    def kw_string(line, kw)
+      i = line.index(kw)
+      return "" if i.nil?
+      after = line[(i || 0) + kw.length, line.length] || ""
+      t = after.strip
+      return "" unless t.start_with?("\"")
+      body = t[1, t.length] || ""
+      e = body.index("\"")
+      e.nil? ? "" : (body[0, e || 0] || "")
+    end
+
+    #: (String, String) -> String
+    def kw_symbol(line, kw)
+      i = line.index(kw)
+      return "" if i.nil?
+      rest = line[(i || 0) + kw.length, line.length] || ""
+      trim_chars(split_first(rest.strip), ":\"'")
+    end
+
+    #: (String) -> Array[String]
+    def ident_list(line)
+      a = line.index("[")
+      return [] if a.nil?
+      rest = line[(a || 0) + 1, line.length] || ""
+      b = rest.index("]")
+      return [] if b.nil?
+      inner = rest[0, b || 0] || ""
+      inner.split(",").map { |s| trim_chars(s.strip, ":\"'") }.reject { |s| s.empty? }
+    end
+
+    #: (String, String) -> String
+    def join_url(base, seg)
+      b = trim_right(base, "/")
+      s = trim_left(seg, "/")
+      if b.empty? && s.empty?
+        "/"
+      elsif b.empty?
+        "/#{s}"
+      elsif s.empty?
+        b
+      else
+        "#{b}/#{s}"
+      end
+    end
+
+    #: (String) -> String
+    def scope_prefix(line)
+      scoped = line.start_with?("scope ")
+      rest = scoped ? (line[6, line.length] || "") : ""
+      p = scoped ? trim_chars(trim_chars(split_first(rest.strip), "\""), "'") : ""
+      return p unless p.empty?
+      ns = decl_name(line, ["namespace "])
+      ns.empty? ? "" : "/#{ns}"
+    end
+
+    #: (String, String, String) -> Array[String]
+    def route_build(line, verb, upper)
+      rest = line[verb.length, line.length] || ""
+      path = if verb == "root "
+        "/"
+      else
+        trim_chars(trim_chars(split_first(rest.strip), "\""), "'")
+      end
+      return [] unless path.start_with?("/")
+      to = kw_string(line, "to:")
+      target = to.empty? ? "inline" : to
+      [upper, path, target]
+    end
+
+    #: (String) -> Array[String]
+    def http_route(line)
+      return route_build(line, "get ", "GET") if line.start_with?("get ")
+      return route_build(line, "post ", "POST") if line.start_with?("post ")
+      return route_build(line, "put ", "PUT") if line.start_with?("put ")
+      return route_build(line, "patch ", "PATCH") if line.start_with?("patch ")
+      return route_build(line, "delete ", "DELETE") if line.start_with?("delete ")
+      return route_build(line, "root ", "GET") if line.start_with?("root ")
+      []
+    end
+
+    #: (String) -> String
+    def col_parse(line)
+      return "created_at:datetime,updated_at:datetime" if line == "timestamps"
+      kinds = ["column", "string", "text", "integer", "bigint", "boolean", "datetime", "float", "references"]
+      kinds.each do |kind|
+        next unless line.start_with?("#{kind} ")
+        rest = line[kind.length, line.length] || ""
+        parts = rest.split(",").map { |s| trim_chars(s.strip, ":\"'") }.reject { |s| s.empty? }
+        return "#{parts[0] || ""}:#{parts[1] || ""}" if kind == "column" && parts.length >= 2
+        return "#{parts[0] || ""}:#{kind}" if parts.length >= 1
+        return ""
+      end
+      ""
+    end
+
+    #: (String) -> String
+    def auth_summary(line)
+      kws = ["require_auth:", "require_scope:", "require_role:", "pack:"]
+      parts = []
+      kws.each do |kw|
+        v = kw_symbol(line, kw)
+        parts << "#{kw}#{v}" unless v.empty?
+      end
+      parts.empty? ? "public" : parts.join(",")
+    end
+
+    #: (String) -> Array[String]
+    def walk_rbst(root)
+      skip = [".git", "target", "build", "node_modules", ".opencode", ".claude", ".codex", ".cursor"]
+      Fs.walk_files!(root, 512, 64_000_000, skip).select { |rel|
+        rel.end_with?(".rbst") && (Fs.file_size(Path.join(root, rel)).ok || 0) <= 2_097_152
+      }
+    end
+
+    #: () -> String
+    def r2r_bin
+      ["SOKURYU_R2R_BIN", "R2R_BIN"].each do |var|
+        custom = (Env.get(var) || "").strip
+        return custom if !custom.empty? && Fs.is_file?(custom)
+      end
+      ok = Proc.status("r2r", ["--version"]).map { |s| s == 0 }.ok || false
+      ok ? "r2r" : ""
+    end
+
+    #: (String) -> Array[String]
+    def scan_schema(path)
+      src = Fs.read(path).ok || ""
+      recs = []
+      st = SchemaScanState.new
+      src.lines.each do |raw|
+        line = strip_comment(raw).strip
+        next if line.empty?
+        tbl = st.kind == "M" ? "" : decl_name(line, ["table ", "create_table "])
+        mdl = decl_name(line, ["model "])
+        if !tbl.empty?
+          recs << "T\t#{tbl}"
+          st.depth = opens_block?(line) ? 1 : 0
+          st.kind = "T"
+          st.name = tbl
+        elsif !mdl.empty?
+          recs << "M\t#{mdl}"
+          st.depth = opens_block?(line) ? 1 : 0
+          st.kind = "M"
+          st.name = mdl
+        elsif !st.kind.empty?
+          nd = opens_block?(line) ? st.depth + 1 : st.depth
+          if line == "end" || line.start_with?("end ")
+            closed = nd - 1
+            st.depth = closed < 0 ? 0 : closed
+            if closed <= 0
+              st.kind = ""
+              st.name = ""
+            end
+          else
+            if st.kind == "T"
+              col = col_parse(line)
+              recs << "C\t#{st.name}\t#{col}" unless col.empty?
+            else
+              tname = decl_name(line, ["table_name ", "table "])
+              if !tname.empty?
+                recs << "MT\t#{st.name}\t#{tname}"
+              elsif line.start_with?("belongs_to ") || line.start_with?("has_many ") || line.start_with?("has_one ")
+                recs << "MA\t#{st.name}\t#{line}"
+              elsif line.start_with?("validates ")
+                recs << "MV\t#{st.name}\t#{line}"
+              end
+            end
+            st.depth = nd
+          end
+        end
+      end
+      recs
+    end
+
+    #: (String, String, String, String) -> Array[String]
+    def route_records(line, base, guard, rel)
+      res = decl_name(line, ["resources "])
+      one = decl_name(line, ["resource "])
+      mnt = decl_name(line, ["mount "])
+      recs = []
+      if !res.empty?
+        p = join_url(base, "/#{res}")
+        rows = ["GET\t\tindex", "GET\t/new\tnew", "POST\t\tcreate", "GET\t/:id\tshow", "GET\t/:id/edit\tedit", "PATCH\t/:id\tupdate", "DELETE\t/:id\tdestroy"]
+        rows.each do |row|
+          f = row.split("\t")
+          recs << "#{f[0] || ""}\t#{p}#{f[1] || ""}\t#{res}##{f[2] || ""}\t#{guard}\t#{rel}"
+        end
+      elsif !one.empty?
+        p = join_url(base, "/#{one}")
+        rows = ["GET\t/new\tnew", "POST\t\tcreate", "GET\t\tshow", "PATCH\t\tupdate", "DELETE\t\tdestroy"]
+        rows.each do |row|
+          f = row.split("\t")
+          recs << "#{f[0] || ""}\t#{p}#{f[1] || ""}\t#{one}##{f[2] || ""}\t#{guard}\t#{rel}"
+        end
+      elsif !mnt.empty?
+        at = kw_string(line, "at:")
+        path = at.empty? ? "/#{mnt}" : at
+        recs << "MOUNT\t#{join_url(base, path)}\tpack:#{mnt}\t#{guard}\t#{rel}"
+      else
+        r = http_route(line)
+        recs << "#{r[0] || ""}\t#{join_url(base, r[1] || "")}\t#{r[2] || ""}\t#{guard}\t#{rel}" unless r.empty?
+      end
+      recs
+    end
+
+    #: (String, String) -> Array[String]
+    def scan_routes(path, rel)
+      src = Fs.read(path).ok || ""
+      recs = []
+      st = RouteScanState.new
+      src.lines.each do |raw|
+        line = strip_comment(raw).strip
+        if line.empty?
+          next
+        elsif line == "end" || line.start_with?("end ")
+          nd = st.depth > 0 ? st.depth - 1 : 0
+          st.stack = st.stack.select { |e| e.depth <= nd }
+          st.depth = nd
+        else
+          pfx = scope_prefix(line)
+          if !pfx.empty?
+            if opens_block?(line)
+              st.depth += 1
+              st.stack << RouteScope.new(depth: st.depth, prefix: pfx)
+            end
+          else
+            base = st.stack.reduce("") { |a, e| join_url(a, e.prefix) }
+            guard = auth_summary(line)
+            recs = recs.concat(route_records(line, base, guard, rel))
+            st.depth += 1 if opens_block?(line)
+          end
+        end
+      end
+      recs
+    end
+
+    #: (String) -> String
+    def inspect_schema(dir)
+      root = GenHelpers.workspace(dir)
+      canon = Fs.canonicalize!(root)
+      files = walk_rbst(canon)
+      recs = []
+      files.each { |rel| recs = recs.concat(scan_schema(Path.join(canon, rel))) }
+      names = recs.select { |r| r.start_with?("T\t") }.map { |r| r[2, r.length] || "" }.sort.dedup
+      t_json = names.map { |t|
+        cols = recs.select { |r| r.start_with?("C\t#{t}\t") }.map { |r| r[(t.length + 3), r.length] || "" }
+        "{\"name\":#{Json.str(t)},\"columns\":#{Json.array(cols.map { |c| Json.str(c) })}}"
+      }
+      m_names = recs.select { |r| r.start_with?("M\t") }.map { |r| r[2, r.length] || "" }.sort.dedup
+      m_json = m_names.map { |m|
+        mt_rec = recs.select { |r| r.start_with?("MT\t#{m}\t") }.last || ""
+        parts = mt_rec.split("\t")
+        tbl = mt_rec.empty? ? "" : (parts[2] || "")
+        tj = mt_rec.empty? ? "null" : Json.str(tbl)
+        assocs = recs.select { |r| r.start_with?("MA\t#{m}\t") }.map { |r|
+          f = r.split("\t")
+          f[2] || ""
+        }
+        va = recs.select { |r| r.start_with?("MV\t#{m}\t") }.map { |r|
+          f = r.split("\t")
+          f[2] || ""
+        }
+        "{\"name\":#{Json.str(m)},\"table\":#{tj},\"associations\":#{Json.array(assocs.map { |x| Json.str(x) })},\"validations\":#{Json.array(va.map { |x| Json.str(x) })}}"
+      }
+      "{\"dir\":#{Json.str(root)},\"files_scanned\":#{files.length},\"tables\":[#{t_json.join(",")}],\"models\":[#{m_json.join(",")}]}"
+    end
+
+    #: (String) -> String
+    def list_routes(dir)
+      root = GenHelpers.workspace(dir)
+      canon = Fs.canonicalize!(root)
+      files = walk_rbst(canon)
+      recs = []
+      files.each { |rel| recs = recs.concat(scan_routes(Path.join(canon, rel), rel)) }
+      items = recs.map { |r|
+        f = r.split("\t")
+        "{\"method\":#{Json.str(f[0] || "")},\"path\":#{Json.str(f[1] || "")},\"target\":#{Json.str(f[2] || "")},\"auth\":#{Json.str(f[3] || "")},\"file\":#{Json.str(f[4] || "")}}"
+      }
+      "{\"dir\":#{Json.str(root)},\"count\":#{recs.length},\"routes\":[#{items.join(",")}]}"
+    end
+  end
+end

@@ -1,0 +1,322 @@
+# typed: true
+# Zero-Rust Sokuryu release packaging CLI compiled by r2r-clap.
+
+cli "sokuryu-pkg", version: "0.1.0", about: "Zero-Rust Sokuryu release packaging CLI" do
+  set :rust, :none
+
+  args :RenderPackagesArgs do
+    option :version, :string, optional: true, help: "Release SemVer (e.g. 0.1.0 or v0.1.0)"
+    option :checksums, :string, optional: true, help: "Path to SHA256SUMS file"
+    option :out, :string, optional: true, help: "Output directory for rendered packages"
+    flag :check, help: "Dry-run validation without writing files"
+    flag :verify_cli_version, help: "Verify cli.rbst, mcp.rbst, core.rbst, collector/app.rbst match"
+    option :repo_root, :string, optional: true, help: "Repository root (default: .)"
+    option :templates_dir, :string, optional: true, help: "Templates directory (default: <repo-root>/packaging)"
+  end
+
+  helper :valid_semver?, args: %i[string], returns: :bool do |raw|
+    s = raw.strip.delete_prefix("v")
+    return false if s.empty? || s.include?(" ") || s.include?("\t")
+    dash = s.index("-")
+    core = dash.nil? ? s : (s[0, dash] || "")
+    pre = dash.nil? ? "" : (s[dash + 1, s.length] || "")
+    return false if !dash.nil? && pre.empty?
+    parts = core.split(".")
+    return false unless parts.length == 3
+    return false unless parts.all? { |p| !p.empty? && p.chars.all? { |c| "0123456789".include?(c) } }
+    return true if pre.empty?
+    pre.chars.all? { |c| "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-".include?(c) }
+  end
+
+  helper :normalize_semver, args: %i[string], returns: :string do |raw|
+    trimmed = raw.strip
+    raise "missing --version" if trimmed.empty?
+    ver = trimmed.delete_prefix("v")
+    raise "invalid SemVer version \"#{raw}\" (expected X.Y.Z or X.Y.Z-prerelease)" unless valid_semver?(ver)
+    ver
+  end
+
+  helper :aur_pkgver, args: %i[string], returns: :string do |ver|
+    ver.tr("-", ".")
+  end
+
+  helper :valid_sha256?, args: %i[string], returns: :bool do |raw|
+    t = raw.strip
+    t.length == 64 && t.chars.all? { |c| "0123456789abcdefABCDEF".include?(c) }
+  end
+
+  helper :validate_sha256, args: %i[string string], returns: :string do |value, label|
+    trimmed = value.strip
+    raise "missing SHA-256 checksum for #{label}" if trimmed.empty?
+    raise "refusing SKIP checksum for #{label}" if trimmed.downcase == "skip"
+    raise "invalid SHA-256 checksum for #{label}: \"#{trimmed}\" (expected 64 hex characters)" unless valid_sha256?(trimmed)
+    trimmed.downcase
+  end
+
+  helper :find_unexpanded_placeholder, args: %i[string], returns: :"string?" do |text|
+    idx = text.index("{{")
+    return nil if idx.nil?
+    rest = text[idx, text.length] || ""
+    close_idx = rest.index("}}")
+    return nil if close_idx.nil?
+    rest[0, close_idx + 2]
+  end
+
+  helper :first_quoted_string, args: %i[string], returns: :"string?" do |line|
+    q1 = line.index("\"")
+    return nil if q1.nil?
+    rest = line[q1 + 1, line.length] || ""
+    q2 = rest.index("\"")
+    return nil if q2.nil?
+    rest[0, q2]
+  end
+
+  helper :extract_named_block_version, args: %i[string string string], returns: :"string?" do |src, kw, name|
+    in_block = false
+    prefix = "#{kw} "
+    needle = "\"#{name}\""
+    src.lines.each do |line|
+      t = line.strip
+      in_block = true if t.start_with?(prefix) && t.include?(needle)
+      next unless in_block
+      if t.include?("version:")
+        pos = t.index("version:")
+        return first_quoted_string(t[pos, t.length] || "") unless pos.nil?
+      end
+      in_block = false if t.end_with?(" do") || t == "do"
+    end
+    nil
+  end
+
+  helper :extract_sokuryu_version_cmd, args: %i[string], returns: :"string?" do |src|
+    in_cmd = false
+    src.lines.each do |line|
+      t = line.strip
+      if t == "command :version" || t.start_with?("command :version,") || t.start_with?("command :version ")
+        in_cmd = true
+        next
+      end
+      next unless in_cmd
+      if t.start_with?("command ") || t.start_with?("law ") || t.start_with?("helper ") || t.start_with?("module ")
+        in_cmd = false
+        next
+      end
+      next unless t.include?("\"sokuryu ")
+      pos = t.index("\"sokuryu ")
+      next if pos.nil?
+      q = first_quoted_string(t[pos, t.length] || "")
+      return (q || "").delete_prefix("sokuryu ") unless q.nil?
+    end
+    nil
+  end
+
+  module SokuryuPackager
+    extend self
+
+    #: (String) -> String
+    def read_cli_version!(repo_root)
+      root = Fs.canonicalize(repo_root).ok || repo_root
+      cli_rbst = Path.join(root, "cli.rbst")
+      raise "missing CLI version source: #{cli_rbst}" unless Fs.is_file?(cli_rbst)
+      ver_opt = extract_named_block_version(Fs.read!(cli_rbst), "cli", "sokuryu")
+      raise "could not parse cli version in #{cli_rbst}" if ver_opt.nil?
+      ver_opt || ""
+    end
+
+    #: (String, String) -> String
+    def verify_cli_version!(repo_root, expected_version)
+      ver = normalize_semver(expected_version)
+      root = Fs.canonicalize(repo_root).ok || repo_root
+      cli_rbst = Path.join(root, "cli.rbst")
+      mcp_rbst = Path.join(root, "mcp.rbst")
+      core_rbst = Path.join(root, "core.rbst")
+      collector_rbst = Path.join(Path.join(root, "collector"), "app.rbst")
+      [cli_rbst, mcp_rbst, core_rbst, collector_rbst].each { |p| raise "missing version source: #{p}" unless Fs.is_file?(p) }
+      cli_src = Fs.read!(cli_rbst)
+      cli_ver = extract_named_block_version(cli_src, "cli", "sokuryu")
+      cmd_ver = extract_sokuryu_version_cmd(cli_src)
+      mcp_ver = extract_named_block_version(Fs.read!(mcp_rbst), "mcp", "sokuryu")
+      core_ver = extract_named_block_version(Fs.read!(core_rbst), "core", "auth_core")
+      col_ver = extract_named_block_version(Fs.read!(collector_rbst), "application", "r2r-otel-collector")
+      raise "could not parse cli version in #{cli_rbst}" if cli_ver.nil?
+      raise "could not parse command :version in #{cli_rbst}" if cmd_ver.nil?
+      raise "could not parse mcp version in #{mcp_rbst}" if mcp_ver.nil?
+      raise "could not parse core version in #{core_rbst}" if core_ver.nil?
+      raise "could not parse collector version in #{collector_rbst}" if col_ver.nil?
+      cli_v = cli_ver || ""
+      cmd_v = cmd_ver || ""
+      mcp_v = mcp_ver || ""
+      core_v = core_ver || ""
+      col_v = col_ver || ""
+      mismatches = []
+      mismatches << "cli.rbst(cli)=#{cli_v}" if cli_v != ver
+      mismatches << "cli.rbst(command :version)=#{cmd_v}" if cmd_v != ver
+      mismatches << "mcp.rbst=#{mcp_v}" if mcp_v != ver
+      mismatches << "core.rbst=#{core_v}" if core_v != ver
+      mismatches << "collector/app.rbst=#{col_v}" if col_v != ver
+      raise "version drift (expected #{ver}): #{mismatches.join(', ')}" unless mismatches.empty?
+      ver
+    end
+
+    #: (String) -> Hash[String, String]
+    def load_checksums(path)
+      raise "missing --checksums path" if path.strip.empty?
+      raise "checksums file not found: #{path}" unless Fs.is_file?(path)
+      sums = Hash.new(:string)
+      Fs.read!(path).lines.each_with_index do |line, idx|
+        stripped = line.strip
+        next if stripped.empty? || stripped.start_with?("#")
+        parts = stripped.split
+        raise "#{path}:#{idx + 1}: malformed checksum line" if parts.length < 2
+        digest = parts[0] || ""
+        rest = stripped.delete_prefix(digest).strip.delete_prefix("*")
+        raise "#{path}:#{idx + 1}: malformed checksum line (missing filename)" if rest.empty?
+        filename = Path.file_name(rest) || rest
+        sums[filename] = validate_sha256(digest, filename)
+      end
+      sums
+    end
+
+    #: (String, Hash[String, String]) -> Hash[String, String]
+    def build_variables(ver, checksums)
+      a_lx64 = "sokuryu-v#{ver}-x86_64-unknown-linux-gnu.tar.gz"
+      a_larm = "sokuryu-v#{ver}-aarch64-unknown-linux-gnu.tar.gz"
+      a_darm = "sokuryu-v#{ver}-aarch64-apple-darwin.tar.gz"
+      a_dx64 = "sokuryu-v#{ver}-x86_64-apple-darwin.tar.gz"
+      linux_x64 = validate_sha256(checksums.fetch(a_lx64, ""), a_lx64)
+      linux_arm = validate_sha256(checksums.fetch(a_larm, ""), a_larm)
+      darwin_arm = validate_sha256(checksums.fetch(a_darm, ""), a_darm)
+      darwin_x64 = validate_sha256(checksums.fetch(a_dx64, ""), a_dx64)
+      {
+        "VERSION" => ver,
+        "PKGVER" => aur_pkgver(ver),
+        "SHA256_LINUX_X86_64" => linux_x64,
+        "SHA256_LINUX_AARCH64" => linux_arm,
+        "SHA256_LINUX_ARM64" => linux_arm,
+        "SHA256_DARWIN_ARM64" => darwin_arm,
+        "SHA256_DARWIN_X86_64" => darwin_x64,
+      }
+    end
+
+    #: (String, Hash[String, String], String) -> String
+    def expand_template(content, vars, label)
+      out = content
+      vars.each { |k, v| out = out.gsub("{{#{k}}}", v) }
+      leftover = find_unexpanded_placeholder(out)
+      raise "unexpanded placeholder(s) in #{label}: #{leftover || ''}" unless leftover.nil?
+      out
+    end
+
+    #: (Hash[String, String]) -> String
+    def build_srcinfo_bin(vars)
+      ver = vars.fetch("VERSION", "")
+      pkgver = vars.fetch("PKGVER", "")
+      repo_url = "https://github.com/rajangdavis/sokuryu"
+      [
+        "pkgbase = sokuryu-bin",
+        "\tpkgdesc = Native full-stack web framework and CLI compiled to Rust via r2r (prebuilt binary)",
+        "\tpkgver = #{pkgver}",
+        "\tpkgrel = 1",
+        "\turl = #{repo_url}",
+        "\tarch = x86_64",
+        "\tarch = aarch64",
+        "\tlicense = MIT",
+        "\tdepends = glibc",
+        "\tdepends = gcc-libs",
+        "\tdepends = r2r",
+        "\toptdepends = rust: compile emitted crates with cargo (sokuryu build)",
+        "\tprovides = sokuryu",
+        "\tconflicts = sokuryu",
+        "\tsource_x86_64 = sokuryu-bin-#{ver}-x86_64.tar.gz::#{repo_url}/releases/download/v#{ver}/sokuryu-v#{ver}-x86_64-unknown-linux-gnu.tar.gz",
+        "\tsha256sums_x86_64 = #{vars.fetch('SHA256_LINUX_X86_64', '')}",
+        "\tsource_aarch64 = sokuryu-bin-#{ver}-aarch64.tar.gz::#{repo_url}/releases/download/v#{ver}/sokuryu-v#{ver}-aarch64-unknown-linux-gnu.tar.gz",
+        "\tsha256sums_aarch64 = #{vars.fetch('SHA256_LINUX_AARCH64', '')}",
+        "",
+        "pkgname = sokuryu-bin",
+        "",
+      ].join("\n")
+    end
+
+    #: (String?, String?, String?, bool, bool, String?, String?) -> String
+    def run(version, checksums, out_dir, check, verify_cli_version, repo_root, templates_dir)
+      root = repo_root || "."
+      raw_ver = (version || "").strip
+      sums_empty = checksums.nil? || (checksums || "").strip.empty?
+      if raw_ver.empty? && verify_cli_version && sums_empty
+        verified = verify_cli_version!(root, read_cli_version!(root))
+        return "render_packages: CLI version #{verified} verified"
+      end
+      ver = normalize_semver(raw_ver)
+      if verify_cli_version
+        verified = verify_cli_version!(root, ver)
+        return "render_packages: CLI version #{verified} verified" if checksums.nil?
+      end
+      raise "render_packages: --checksums is required" if checksums.nil?
+      raise "render_packages: --out is required unless --check is set" if !check && out_dir.nil?
+      tdir = templates_dir || Path.join(root, "packaging")
+      vars = build_variables(ver, load_checksums(checksums || ""))
+      outputs = Hash.new(:string)
+      {
+        "aur/sokuryu-bin/PKGBUILD.tmpl" => "aur/sokuryu-bin/PKGBUILD",
+        "homebrew/sokuryu.rb.tmpl" => "homebrew/Formula/sokuryu.rb",
+      }.each do |tmpl_rel, out_rel|
+        tmpl_path = Path.join(tdir, tmpl_rel)
+        raise "missing template: #{tmpl_path}" unless Fs.is_file?(tmpl_path)
+        outputs[out_rel] = expand_template(Fs.read!(tmpl_path), vars, tmpl_rel)
+      end
+      outputs["aur/sokuryu-bin/.SRCINFO"] = build_srcinfo_bin(vars)
+      outputs.each do |rel, body|
+        leftover = find_unexpanded_placeholder(body)
+        raise "unexpanded placeholder(s) in #{rel}: #{leftover || ''}" unless leftover.nil?
+      end
+      return "render_packages: check OK for v#{ver} (#{outputs.length} files validated)" if check
+      dest_root = out_dir || ""
+      raise "missing required --out directory" if dest_root.strip.empty?
+      outputs.each do |rel, body|
+        dest = Path.join(dest_root, rel)
+        Fs.mkdir_p!(Path.parent(dest) || dest_root)
+        Fs.write!(dest, body)
+      end
+      "render_packages: rendered #{outputs.length} files for v#{ver} into #{dest_root}"
+    end
+  end
+
+  command :render_packages, args: :RenderPackagesArgs, about: "Render AUR PKGBUILD/.SRCINFO and Homebrew Formula from SHA256SUMS" do
+    run do |version, checksums, out, check, verify_cli_version, repo_root, templates_dir|
+      SokuryuPackager.run(version, checksums, out, check, verify_cli_version, repo_root, templates_dir)
+    end
+  end
+
+  law :semver_validation do
+    valid_semver?("0.1.0") && valid_semver?("v0.1.0-rc.1") && !valid_semver?("") && !valid_semver?("0.1") && !valid_semver?("0.1.0-")
+  end
+  law :aur_pkgver_replaces_dashes do
+    aur_pkgver("0.1.0-rc.1") == "0.1.0.rc.1" && aur_pkgver("0.1.0") == "0.1.0"
+  end
+  law :sha256_hex_validation do
+    hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    valid_sha256?(hex) && valid_sha256?(hex.upcase) && !valid_sha256?("SKIP") && !valid_sha256?("deadbeef")
+  end
+  law :template_placeholder_rejection do
+    find_unexpanded_placeholder("version \"0.1.0\"\n").nil? && find_unexpanded_placeholder("sha256 \"{{SHA256_MISSING}}\"") == "{{SHA256_MISSING}}"
+  end
+  law :sokuryu_version_extraction do
+    cli_sample = "cli \"sokuryu\", version: \"0.1.0\" do\n  command :version do\n    run do\n      \"sokuryu 0.1.0\"\n    end\n  end\nend\n"
+    mcp_sample = "mcp \"sokuryu\",\n    version: \"0.1.0\" do\nend\n"
+    extract_named_block_version(cli_sample, "cli", "sokuryu") == "0.1.0" &&
+      extract_sokuryu_version_cmd(cli_sample) == "0.1.0" &&
+      extract_named_block_version(mcp_sample, "mcp", "sokuryu") == "0.1.0"
+  end
+
+  law :sokuryu_version_extraction_negative do
+    wrong_name = "cli \"other\", version: \"9.9.9\" do\nend\n"
+    body_comment = "cli \"sokuryu\" do\n  # version: \"9.9.9\"\nend\n"
+    prefix_collision = "cli \"sokuryu\", version: \"0.1.0\" do\n  command :version_check do\n    run do\n      \"sokuryu 9.9.9\"\n    end\n  end\nend\n"
+    bleed_next_cmd = "command :version do\n  run do\n    \"ok\"\n  end\nend\ncommand :other do\n  run do\n    \"sokuryu 9.9.9\"\n  end\nend\n"
+    extract_named_block_version(wrong_name, "cli", "sokuryu").nil? &&
+      extract_named_block_version(body_comment, "cli", "sokuryu").nil? &&
+      extract_sokuryu_version_cmd(prefix_collision).nil? &&
+      extract_sokuryu_version_cmd(bleed_next_cmd).nil? &&
+      extract_sokuryu_version_cmd(wrong_name).nil?
+  end
+end

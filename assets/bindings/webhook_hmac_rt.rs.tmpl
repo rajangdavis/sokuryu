@@ -1,0 +1,19 @@
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub fn sign_hex(secret: &str, payload: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(payload);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify(secret: &str, payload: &[u8], sig_hex: &str) -> bool {
+    let Ok(provided) = hex::decode(sig_hex) else { return false; };
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(payload);
+    let expected = mac.finalize().into_bytes();
+    expected.as_slice().ct_eq(provided.as_slice()).into()
+}

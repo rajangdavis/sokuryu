@@ -1,0 +1,266 @@
+# typed: true
+# Sokuryu MCP Server — workspace inspection, scaffolding, verification, and embedded skills.
+mcp "sokuryu",
+    version: "0.1.0",
+    title: "Sokuryu Framework MCP Server",
+    description: "Read-only inspection, workspace-scoped code generation, verification tools, and compiler-aligned embedded agent skills for Sokuryu applications.",
+    instructions: "Read sokuryu://skills/sokuryu-app, sokuryu://skills/sokuryu-packs, or sokuryu://skills/sokuryu-verify for Sokuryu conventions. Read tools require :read scope, generators require :generate scope, and verification tools require :verify scope." do
+  set :rust, :none
+
+  use_dsl "dsl/skills.rbst"
+  use_dsl "dsl/deploy_gen.rbst"
+  use_dsl "dsl/gen_helpers.rbst"
+  use_dsl "dsl/mcp_gen.rbst"
+
+  use_dsl "dsl/mcp_tools.rbst"
+  use_dsl "dsl/mcp_verify.rbst"
+  use_dsl "dsl/mcp_traces.rbst"
+
+  auth do
+    kernel :auth, over: :direct
+    principal :user, id: :string, claims: [:role]
+    scope :read, bit: 0
+    scope :generate, bit: 1
+    scope :verify, bit: 2
+    role :viewer, scopes: [:read]
+    role :developer, scopes: [:read, :generate, :verify]
+    role :admin, scopes: [:read, :generate, :verify]
+    key_epoch current: 1, accept_previous: true, secret_env: "SOKURYU_AUTH_SECRET"
+    token_ttl 900
+    rate_limit burst: 60, refill_per_sec: 10
+    stdio_auth env: "SOKURYU_MCP_TOKEN", default_scopes: [:read, :generate, :verify], allow_unauthenticated: true
+    audit :jsonl
+  end
+
+  params :DirParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+  end
+
+  params :GenerateParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :name, :string, pattern: "^[A-Za-z][A-Za-z0-9_]*$",
+          description: "Model or resource name (e.g. Post or blog_post)."
+    field :fields, :string, default: "",
+          description: "Space- or comma-separated name:type pairs (e.g. \"title:string body:text\")."
+  end
+
+  params :DeployGenerateParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :provider, :string, description: "Deploy provider (only fly is supported)."
+    field :options, :string, default: "", description: "Deploy options, e.g. \"--region iad --domain app.example.com --dns squarespace\"."
+  end
+
+  params :EmitDiffParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :file, :string, default: "app.rbst",
+          description: "Relative path to the .rbst entrypoint to emit and diff."
+  end
+
+  params :InspectAtParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :file, :string, default: "",
+          description: "Relative path to a .rbst file inside the workspace (defaults to config/application.rbst or app.rbst)."
+    field :at, :string, description: "1-based source location as <line:col>."
+    field :format, :string, default: "json", description: "Output format: json or text."
+  end
+
+  params :ExpandBlockParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :file, :string, default: "",
+          description: "Relative path to a .rbst file inside the workspace (defaults to config/application.rbst or app.rbst)."
+    field :at, :string, default: "", description: "Optional 1-based source location as <line:col>."
+    field :format, :string, default: "json", description: "Output format: json or text."
+  end
+
+  params :FormatRbstParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :file, :string, description: "Relative path to a .rbst file inside the workspace."
+    field :check, :bool, default: false, description: "Verify formatting with --check instead of --stdout."
+  end
+
+  params :QueryTracesParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :db_path, :string, default: "",
+          description: "SQLite collector database path (relative to the workspace, or an absolute .sqlite/.db/.sqlite3 file). Empty auto-discovers OTEL_DB_PATH/DATABASE_PATH or common db paths."
+    field :service, :string, default: "", description: "Exact service name filter."
+    field :status, :string, default: "", description: "Status filter: error (status_code 2), ok (anything else), or empty for all."
+    field :trace_id, :string, default: "", description: "Exact trace id or hexadecimal prefix."
+    field :limit, :i64, default: 20, description: "Maximum traces to return (clamped to 1..200)."
+  end
+
+  params :CaptureTraceRegressionParams do
+    field :dir, :string, default: ".", description: "Workspace directory of the Sokuryu application."
+    field :db_path, :string, default: "", description: "SQLite collector database path; empty auto-discovers."
+    field :trace_id, :string, default: "", description: "Trace id or unique hexadecimal prefix; empty selects the latest error trace."
+    field :function, :string, default: "", description: "Function name for the regression seed; defaults to the trace root span name."
+  end
+
+  tool :inspect_schema, params: :DirParams, title: "Inspect Sokuryu schema",
+       description: "Parse .rbst schema and model definitions in a Sokuryu workspace and return tables, columns, and associations.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir|
+      McpTools.inspect_schema(dir)
+    end
+  end
+
+  tool :list_routes, params: :DirParams, title: "List Sokuryu routes",
+       description: "Extract HTTP routes, methods, paths, targets, and auth guards from .rbst files in a Sokuryu workspace.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir|
+      McpTools.list_routes(dir)
+    end
+  end
+
+  tool :type_graph, params: :DirParams, title: "Sokuryu type and pack graph",
+       description: "Build a compact type, model, and Sokuryu Pack dependency graph from .rbst files in a workspace.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir|
+      McpVerify.type_graph(dir)
+    end
+  end
+
+  tool :generate_model, params: :GenerateParams, title: "Generate Sokuryu model",
+       description: "Generate a Sokuryu model and matching database migration inside a workspace directory.",
+       destructive: false, idempotent: false, open_world: false,
+       require_scope: :generate do
+    body do |dir, name, fields|
+      McpGen.generate_model(dir, name, fields)
+    end
+  end
+
+  tool :generate_scaffold, params: :GenerateParams, title: "Generate Sokuryu scaffold",
+       description: "Generate a Sokuryu model, migration, RESTful controller, and Sokuryu Views inside a workspace directory.",
+       destructive: false, idempotent: false, open_world: false,
+       require_scope: :generate do
+    body do |dir, name, fields|
+      McpGen.generate_scaffold(dir, name, fields)
+    end
+  end
+
+  tool :generate_deploy, params: :DeployGenerateParams, title: "Generate Fly.io deployment",
+       description: "Write production-safe Fly.io manifests (fly.toml, Dockerfile, .dockerignore, config/deploy/fly.md, and an optional Squarespace DNS JSON) into a Sokuryu workspace.",
+       destructive: false, idempotent: true, open_world: false,
+       require_scope: :generate do
+    body do |dir, provider, options|
+      DeployGen.mcp(dir, provider, options)
+    end
+  end
+
+  tool :schema_check, params: :DirParams, title: "Check Sokuryu schema",
+       description: "Validate .rbst schema/model definitions statically and with r2r check when available.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :verify do
+    body do |dir|
+      McpVerify.schema_check(dir)
+    end
+  end
+
+  tool :emit_diff, params: :EmitDiffParams, title: "Emit and diff Sokuryu crate",
+       description: "Run r2r build --emit-only into a temporary directory and summarize emitted Rust file sizes and diffs.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :verify do
+    body do |dir, file|
+      McpVerify.emit_diff(dir, file)
+    end
+  end
+
+  tool :inspect_at, params: :InspectAtParams, title: "Inspect Sokuryu symbol at location",
+       description: "Run r2r inspect --at <line:col> on a .rbst file inside the workspace and return symbol, type, or causal diagnostic info.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir, file, at, format|
+      McpVerify.inspect_at(dir, file, at, format)
+    end
+  end
+
+  tool :expand_block, params: :ExpandBlockParams, title: "Expand Sokuryu DSL block",
+       description: "Run r2r expand on a .rbst file (optionally narrowed with --at <line:col>) to preview lowered Rust expansion.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir, file, at, format|
+      McpVerify.expand_block(dir, file, at, format)
+    end
+  end
+
+  tool :format_rbst, params: :FormatRbstParams, title: "Format or check Sokuryu source",
+       description: "Run read-only r2r fmt --stdout (or --check) on a .rbst file inside the workspace without mutating files on disk.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir, file, check|
+      McpVerify.format_rbst(dir, file, check)
+    end
+  end
+
+  tool :query_traces, params: :QueryTracesParams, title: "Query traces",
+       description: "Query stored OTLP spans from a SQLite collector database by service, status, trace id, and limit. Returns deterministic JSON trace summaries with spans.",
+       read_only: true, idempotent: true, open_world: false,
+       require_scope: :read do
+    body do |dir, db_path, service, status, trace_id, limit|
+      McpTraces.query_traces(dir, db_path, service, status, trace_id, limit)
+    end
+  end
+
+  tool :capture_trace_regression, params: :CaptureTraceRegressionParams, title: "Capture trace regression",
+       description: "Write a deterministic laws/regressions/trace_<id>.json seed from a stored trace (or the latest error trace) for the r2r regression replay loop.",
+       destructive: false, idempotent: true, open_world: false,
+       require_scope: :verify do
+    body do |dir, db_path, trace_id, function|
+      McpTraces.capture_trace_regression(dir, db_path, trace_id, function)
+    end
+  end
+
+  resource :skill_sokuryu_app,
+           uri: "sokuryu://skills/sokuryu-app",
+           title: "Sokuryu App Skill",
+           description: "Embedded guide to Sokuryu app layout, Data/Models, Views, unified HTTP+MCP Auth, and CLI commands.",
+           mime_type: "text/markdown" do
+    body do
+      skill_doc("sokuryu-app")
+    end
+  end
+
+  resource :skill_sokuryu_packs,
+           uri: "sokuryu://skills/sokuryu-packs",
+           title: "Sokuryu Packs Skill",
+           description: "Embedded guide to Sokuryu Packs: private-by-default internals, exports, owns_tables, depends_on DAG, and HTTP+MCP boundaries.",
+           mime_type: "text/markdown" do
+    body do
+      skill_doc("sokuryu-packs")
+    end
+  end
+
+  resource :skill_sokuryu_verify,
+           uri: "sokuryu://skills/sokuryu-verify",
+           title: "Sokuryu Verify Skill",
+           description: "Embedded guide to the Sokuryu verification loop: r2r check, tier-0 tests, sokuryu test, locked builds, catalog, schema-check, and emit-diff.",
+           mime_type: "text/markdown" do
+    body do
+      skill_doc("sokuryu-verify")
+    end
+  end
+
+  resource :skill_port_rails,
+           uri: "sokuryu://skills/port-rails",
+           title: "Port Rails to Sokuryu Skill",
+           description: "Embedded guide to porting a Rails app to Sokuryu route by route: routes, ActiveRecord, controllers, views, jobs, cable, auth, and Packwerk.",
+           mime_type: "text/markdown" do
+    body do
+      skill_doc("port-rails")
+    end
+  end
+
+  resource :skill_port_laravel,
+           uri: "sokuryu://skills/port-laravel",
+           title: "Port Laravel to Sokuryu Skill",
+           description: "Embedded guide to porting a Laravel app to Sokuryu route by route: routes, Eloquent, Blade, queues, scheduler, auth, policies, broadcasting, and packages.",
+           mime_type: "text/markdown" do
+    body do
+      skill_doc("port-laravel")
+    end
+  end
+
+  transport :stdio
+end

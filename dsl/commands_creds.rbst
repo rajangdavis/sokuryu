@@ -1,0 +1,176 @@
+fragment dsl: :shared do
+  # Encrypted credentials management (AES-256-GCM via HKDF-SHA256, byte-compatible with r2r-axum).
+  module CredsCmd
+    extend self
+
+    #: (String, String, String) -> String
+    def dispatch(action, dir, env_name)
+      case action
+      when "init" then init(dir, env_name)
+      when "show" then show(dir, env_name)
+      when "edit" then edit(dir, env_name)
+      else raise("unknown credentials action '#{action}' (expected init, show, or edit)")
+      end
+    end
+
+    #: (String) -> String
+    def normalize_env(env_name)
+      ev = env_name.strip
+      return "" if ev.empty?
+      ok = ev.chars.all? { |c| GenHelpers.lower_alnum?(c) || c == "_" || c == "-" }
+      raise("invalid credentials env '#{ev}' (expected [a-z0-9_-]+)") unless ok
+      ev
+    end
+
+    #: (String, String) -> String
+    def enc_path_for(root, ev)
+      rel = ev.empty? ? "config/credentials.yml.enc" : "config/credentials/#{ev}.yml.enc"
+      Path.contained_join!(root, rel)
+    end
+
+    #: (String, String) -> String
+    def key_path_for(root, ev)
+      rel = ev.empty? ? "config/master.key" : "config/credentials/#{ev}.key"
+      Path.contained_join!(root, rel)
+    end
+
+    #: (String, String) -> bool
+    def harden_mode(path, mode)
+      res = Proc.status("chmod", [mode, path])
+      res.ok? && (res.ok || 1) == 0
+    end
+
+    #: (String) -> String
+    def resolve_master_key(key_path)
+      env_key = (Env.get("SOKURYU_MASTER_KEY") || "").strip
+      if !env_key.empty?
+        raise("SOKURYU_MASTER_KEY must be at least 32 bytes") if env_key.bytesize < 32
+        env_key
+      elsif Fs.is_file?(key_path)
+        file_key = Fs.read!(key_path).strip
+        raise("master key file #{key_path} must be at least 32 bytes") if file_key.bytesize < 32
+        file_key
+      else
+        raise("missing credentials master key (set SOKURYU_MASTER_KEY or create #{key_path})")
+      end
+    end
+
+    #: (String) -> String
+    def ensure_master_key(key_path)
+      env_key = (Env.get("SOKURYU_MASTER_KEY") || "").strip
+      if !env_key.empty?
+        raise("SOKURYU_MASTER_KEY must be at least 32 bytes") if env_key.bytesize < 32
+        env_key
+      elsif Fs.is_file?(key_path)
+        file_key = Fs.read!(key_path).strip
+        raise("master key file #{key_path} must be at least 32 bytes") if file_key.bytesize < 32
+        file_key
+      else
+        raw = Crypto.random_hex!(32)
+        parent = Path.parent(key_path) || ""
+        Fs.mkdir_p!(parent) unless parent.empty?
+        Fs.write!(key_path, "#{raw}\n")
+        harden_mode(key_path, "600")
+        raw
+      end
+    end
+
+    #: (String, String) -> bool
+    def write_atomic(enc_path, encoded)
+      parent = Path.parent(enc_path) || ""
+      Fs.mkdir_p!(parent) unless parent.empty?
+      tmp_enc = "#{enc_path}.tmp.#{Env.pid}.#{Crypto.random_hex!(4)}"
+      Fs.write!(tmp_enc, "#{encoded}\n")
+      res = Fs.rename(tmp_enc, enc_path)
+      if res.err?
+        cleanup_temp_file(tmp_enc)
+        raise(res.err || "failed to replace #{enc_path}")
+      end
+      true
+    end
+
+    #: (String) -> bool
+    def cleanup_temp_file(path)
+      return true unless Fs.exists?(path)
+      Fs.remove_file(path).ok?
+    end
+
+    #: (String) -> bool
+    def cleanup_temp_dir(dir)
+      return true unless Fs.exists?(dir)
+      Fs.remove_dir_all(dir).ok?
+    end
+
+    #: (String, String) -> String
+    def init(dir, env_name)
+      root = GenHelpers.workspace(dir)
+      ev = normalize_env(env_name)
+      enc_path = enc_path_for(root, ev)
+      key_path = key_path_for(root, ev)
+      raise("credentials file already exists at #{enc_path}") if Fs.is_file?(enc_path)
+      had_key = !(Env.get("SOKURYU_MASTER_KEY") || "").strip.empty? || Fs.is_file?(key_path)
+      master_key = ensure_master_key(key_path)
+      starter = "# Sokuryu encrypted credentials\nsecret_key_base: #{Crypto.random_hex!(32)}\n"
+      encoded = Crypto.aes256_gcm_encrypt!(master_key, starter, "sokuryu-credentials-v1", "sokuryu:credentials:aes256gcm")
+      write_atomic(enc_path, encoded)
+      if had_key
+        "initialized #{enc_path}"
+      else
+        "initialized #{enc_path} (created #{key_path}; keep it out of version control)"
+      end
+    end
+
+    #: (String, String) -> String
+    def show(dir, env_name)
+      root = GenHelpers.workspace(dir)
+      ev = normalize_env(env_name)
+      enc_path = enc_path_for(root, ev)
+      key_path = key_path_for(root, ev)
+      raise("credentials file not found at #{enc_path} (run 'sokuryu credentials:init' first)") unless Fs.is_file?(enc_path)
+      master_key = resolve_master_key(key_path)
+      encoded = Fs.read!(enc_path)
+      Crypto.aes256_gcm_decrypt!(master_key, encoded, "sokuryu-credentials-v1", "sokuryu:credentials:aes256gcm")
+    end
+
+    #: (String, String) -> String
+    def edit(dir, env_name)
+      root = GenHelpers.workspace(dir)
+      ev = normalize_env(env_name)
+      enc_path = enc_path_for(root, ev)
+      key_path = key_path_for(root, ev)
+      init(dir, env_name) unless Fs.is_file?(enc_path)
+      master_key = resolve_master_key(key_path)
+      encoded = Fs.read!(enc_path)
+      plain = Crypto.aes256_gcm_decrypt!(master_key, encoded, "sokuryu-credentials-v1", "sokuryu:credentials:aes256gcm")
+      tmp_dir = Path.join(Env.temp_dir, "sokuryu-creds-#{Env.pid}-#{Crypto.random_hex!(8)}")
+      Fs.mkdir_p!(tmp_dir)
+      harden_mode(tmp_dir, "700")
+      tmp_path = Path.join(tmp_dir, "credentials.yml")
+      Fs.write!(tmp_path, plain)
+      harden_mode(tmp_path, "600")
+      vis = (Env.get("VISUAL") || "").strip
+      ed = vis.empty? ? (Env.get("EDITOR") || "").strip : vis
+      ed_cmd = ed.empty? ? "vi" : ed
+      parts = ed_cmd.split
+      prog = parts.first || "vi"
+      args = parts.drop(1).append(tmp_path)
+      res = Proc.exec_interactive(prog, args)
+      if res.err?
+        cleanup_temp_dir(tmp_dir)
+        raise(res.err || "editor failed")
+      end
+      rc = res.ok || 1
+      if rc != 0
+        cleanup_temp_dir(tmp_dir)
+        raise("editor exited with status #{rc}")
+      end
+      read_res = Fs.read(tmp_path)
+      cleanup_temp_dir(tmp_dir)
+      raise(read_res.err || "failed to read edited credentials") if read_res.err?
+      updated_plain = read_res.ok || ""
+      new_enc = Crypto.aes256_gcm_encrypt!(master_key, updated_plain, "sokuryu-credentials-v1", "sokuryu:credentials:aes256gcm")
+      write_atomic(enc_path, new_enc)
+      "saved encrypted credentials to #{enc_path}"
+    end
+  end
+end

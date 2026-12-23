@@ -1,0 +1,8 @@
+module Http
+  crate "reqwest", "0.12", default_features: false, features: ["rustls-tls-native-roots"]
+  state :client, type_rust: "reqwest::Client", init: "reqwest::Client::builder().pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?"
+
+  sig { params(url: String).returns(String) }
+  rust "async { client.get(url).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string()) }.await", async: true, fallible: true
+  def self.get(url); end
+end

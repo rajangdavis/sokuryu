@@ -1,0 +1,327 @@
+# OTLP span queries and deterministic trace regression capture over otel_spans.
+fragment dsl: :shared do
+  module McpTraces
+    extend self
+
+    #: (String) -> String
+    def workspace(dir)
+      raise("workspace dir contains NUL byte") if dir.include?("\0")
+      path = dir.strip.empty? ? "." : dir.strip
+      raise("workspace directory '#{path}' does not exist") unless Fs.is_dir?(path)
+      res = Fs.canonicalize(path)
+      raise("resolve workspace '#{path}': #{res.err || ""}") if res.err?
+      res.ok || ""
+    end
+
+    #: (String) -> bool
+    def hex_char?(c)
+      "0123456789abcdefABCDEF".include?(c)
+    end
+
+    #: (String) -> bool
+    def hex?(s)
+      !s.empty? && s.chars.all? { |c| hex_char?(c) }
+    end
+
+    #: (String, String) -> String
+    def trim(s, ch)
+      cs = s.chars
+      n = cs.length
+      fi = (0...n).find { |i| (cs[i] || "") != ch }
+      return "" if fi.nil?
+      st = fi || 0
+      li = (0...n).reduce(st) { |acc, i| (cs[i] || "") != ch ? i : acc }
+      s[st, li - st + 1] || ""
+    end
+
+    #: (String) -> bool
+    def dotdot?(raw)
+      raw.split("/").any? { |seg| seg == ".." }
+    end
+
+    #: (String) -> String
+    def db_soft(path)
+      r = Fs.canonicalize(path)
+      return "" if r.err?
+      c = r.ok || ""
+      return "" unless Fs.is_file?(c)
+      ext = (Path.extension(c) || "").downcase
+      (ext == "sqlite" || ext == "db" || ext == "sqlite3") ? c : ""
+    end
+
+    #: (String, String) -> String
+    def db_checked(path, label)
+      r = Fs.canonicalize(path)
+      raise("cannot read database '#{label}': #{r.err || ""}") if r.err?
+      canon = r.ok || ""
+      raise("database '#{label}' is not a regular file") unless Fs.is_file?(canon)
+      ext = (Path.extension(canon) || "").downcase
+      raise("database '#{label}' must end with .sqlite, .db, or .sqlite3") unless ext == "sqlite" || ext == "db" || ext == "sqlite3"
+      canon
+    end
+
+    #: (String, String) -> String
+    def db_try(workspace, value)
+      v = value.strip
+      return "" if v.empty? || v == ":memory:" || v.include?("\0")
+      return db_soft(v) if v.start_with?("/")
+      return "" if dotdot?(v)
+      c = db_soft(Path.join(workspace, v))
+      return "" if c.empty?
+      Path.starts_with?(c, workspace) ? c : ""
+    end
+
+    #: (String) -> String
+    def discover(workspace)
+      rels = ["otel_spans.sqlite3", "db/otel_spans.sqlite3", "collector/otel_spans.sqlite3", "db/development.sqlite3", "storage/otel_spans.sqlite3"]
+      rels.each do |rel|
+        cand = Path.join(workspace, rel)
+        next unless Fs.is_file?(cand)
+        c = db_soft(cand)
+        next if c.empty? || !Path.starts_with?(c, workspace)
+        return c
+      end
+      ""
+    end
+
+    #: (String, String) -> String
+    def resolve_db(workspace, raw)
+      v = raw.strip
+      if !v.empty?
+        raise("database path contains NUL byte") if v.include?("\0")
+        raise("collector database path cannot be :memory:") if v == ":memory:"
+        if v.start_with?("/")
+          db_checked(v, v)
+        else
+          raise("database path '#{v}' must stay inside the workspace") if dotdot?(v)
+          c = db_checked(Path.join(workspace, v), v)
+          raise("database path '#{v}' must stay inside the workspace") unless Path.starts_with?(c, workspace)
+          c
+        end
+      else
+        found = ""
+        ["OTEL_DB_PATH", "OTEL_COLLECTOR_DB", "DATABASE_PATH"].each do |var|
+          break unless found.empty?
+          found = db_try(workspace, Env.get(var) || "")
+        end
+        return found unless found.empty?
+        dbp = discover(workspace)
+        raise("no collector database found; pass db_path or set OTEL_DB_PATH/DATABASE_PATH") if dbp.empty?
+        dbp
+      end
+    end
+
+    #: (String) -> bool
+    def ensure_spans(db)
+      found = Sqlite.query_scalar!(db, "SELECT name FROM sqlite_master WHERE type='table' AND name='otel_spans'", [])
+      raise("database '#{db}' has no otel_spans table") if found.nil?
+      true
+    end
+
+    #: (Array[String]) -> String
+    def span_json(row)
+      sid = row[1] || ""
+      pid = row[2] || ""
+      pid_j = pid.empty? ? "null" : Json.str(pid)
+      svc = row[3] || ""
+      nm = row[4] || ""
+      kind = row[5] || "0"
+      kind = "0" if kind.empty?
+      dur = row[8] || "0"
+      dur = "0" if dur.empty?
+      sc = row[9] || "0"
+      sc = "0" if sc.empty?
+      msg = row[10] || ""
+      msg_j = msg.empty? ? "null" : Json.str(msg)
+      attrs = row[11] || ""
+      "{\"span_id\":#{Json.str(sid)},\"parent_span_id\":#{pid_j},\"name\":#{Json.str(nm)},\"service_name\":#{Json.str(svc)},\"kind\":#{kind},\"duration_us\":#{dur},\"status_code\":#{sc},\"status_message\":#{msg_j},\"attributes_json\":#{Json.str(attrs)}}"
+    end
+
+    #: (String, String) -> String
+    def trace_json(db, tid)
+      rows = Sqlite.query_rows!(db, "SELECT trace_id, span_id, parent_span_id, service_name, name, kind, start_time_unix_nano, end_time_unix_nano, duration_us, status_code, status_message, attributes_json FROM otel_spans WHERE trace_id = ?1 ORDER BY start_time_unix_nano ASC, id ASC", ["#{tid}"])
+      return "" if rows.empty?
+      first = rows[0] || []
+      root = rows.find { |r| (r[2] || "").empty? } || first
+      rsvc = root[3] || ""
+      rname = root[4] || ""
+      min_s = (first[6] || "0").to_i
+      max_e = (first[7] || "0").to_i
+      rows.each do |r|
+        s = (r[6] || "0").to_i
+        e = (r[7] || "0").to_i
+        min_s = s if s < min_s
+        max_e = e if e > max_e
+      end
+      span = max_e - min_s
+      dur = span > 0 ? span / 1000 : 0
+      errors = rows.select { |r| (r[9] || "") == "2" }.length
+      items = rows.map { |r| span_json(r) }
+      "{\"trace_id\":#{Json.str(tid)},\"service\":#{Json.str(rsvc)},\"root_span\":#{Json.str(rname)},\"span_count\":#{rows.length},\"error_count\":#{errors},\"duration_us\":#{dur},\"spans\":[#{items.join(",")}]}"
+    end
+
+    #: (String, String, String, String, i64) -> Array[String]
+    def select_ids(db, service, status, tid, lim)
+      having = ""
+      if status == "error"
+        having = " HAVING SUM(CASE WHEN status_code = 2 THEN 1 ELSE 0 END) > 0"
+      elsif status == "ok"
+        having = " HAVING SUM(CASE WHEN status_code = 2 THEN 1 ELSE 0 END) = 0"
+      elsif !status.empty?
+        raise("status '#{status}' must be error, ok, or empty")
+      end
+      params = []
+      service_sql = ""
+      unless service.empty?
+        service_sql = " AND service_name = ?"
+        params << service
+      end
+      trace_sql = ""
+      if !tid.empty?
+        if tid.length >= 32
+          trace_sql = " AND trace_id = ?"
+          params << tid
+        else
+          trace_sql = " AND trace_id LIKE ?"
+          params << "#{tid}%"
+        end
+      end
+      sql = "SELECT trace_id FROM otel_spans WHERE 1 = 1#{service_sql}#{trace_sql} GROUP BY trace_id#{having} ORDER BY MIN(start_time_unix_nano) DESC, trace_id ASC LIMIT #{lim}"
+      Sqlite.query_rows!(db, sql, params).map { |r| r[0] || "" }
+    end
+
+    #: (String) -> String
+    def latest_trace(db)
+      err = Sqlite.query_scalar!(db, "SELECT trace_id FROM otel_spans WHERE status_code = 2 ORDER BY start_time_unix_nano DESC, id DESC LIMIT 1", [])
+      return err || "" unless err.nil?
+      any = Sqlite.query_scalar!(db, "SELECT trace_id FROM otel_spans ORDER BY start_time_unix_nano DESC, id DESC LIMIT 1", [])
+      raise("no spans stored in the collector database") if any.nil?
+      any || ""
+    end
+
+    #: (String, String) -> bool
+    def exists_trace?(db, trace)
+      v = Sqlite.query_scalar!(db, "SELECT 1 FROM otel_spans WHERE trace_id = ?1 LIMIT 1", [trace])
+      !v.nil?
+    end
+
+    #: (String, String) -> String
+    def resolve_trace(db, raw)
+      if raw.length >= 32
+        raise("trace '#{raw}' not found") unless exists_trace?(db, raw)
+        raw
+      else
+        rows = Sqlite.query_rows!(db, "SELECT DISTINCT trace_id FROM otel_spans WHERE trace_id LIKE ?1 ORDER BY trace_id ASC", ["#{raw}%"])
+        matches = rows.map { |r| r[0] || "" }
+        if matches.empty?
+          raise("no trace matches prefix '#{raw}'")
+        elsif matches.length == 1
+          matches[0] || ""
+        else
+          raise("trace prefix '#{raw}' is ambiguous (#{matches.length} matches)")
+        end
+      end
+    end
+
+    #: (String) -> String
+    def sanitize(raw)
+      out = ""
+      sep = false
+      raw.chars.each do |c|
+        keep = GenHelpers.alnum?(c) || c == "_" || c == ":"
+        if keep
+          out = "#{out}#{c}"
+          sep = false
+        elsif !sep
+          out = "#{out}_"
+          sep = true
+        end
+      end
+      t = trim(out, "_")
+      t.empty? ? "function" : t
+    end
+
+    #: (String, String) -> String
+    def short_id(trace, seed_hex)
+      hexes = trace.downcase.chars.select { |c| hex_char?(c) }
+      n = hexes.length > 12 ? 12 : hexes.length
+      out = (0...n).map { |i| hexes[i] || "" }.join("")
+      fallback = seed_hex[4, 12] || ""
+      out = fallback if out.empty?
+      pad = 12 - out.length
+      zeros = pad > 0 ? (0...pad).reduce("") { |a, _i| "#{a}0" } : ""
+      "#{out}#{zeros}"
+    end
+
+    #: (String, String, String, String, String, i64) -> String
+    def query_traces(dir, db_path, service, status, trace_id, limit)
+      ws = workspace(dir)
+      db = resolve_db(ws, db_path)
+      ensure_spans(db)
+      svc = service.strip
+      st = status.strip
+      tid = trace_id.strip.downcase
+      raise("trace_id '#{tid}' must be hexadecimal") if !tid.empty? && !hex?(tid)
+      lim = if limit <= 0
+        20
+      elsif limit > 200
+        200
+      else
+        limit
+      end
+      ids = select_ids(db, svc, st, tid, lim)
+      traces = []
+      ids.each do |id|
+        js = trace_json(db, id)
+        traces << js unless js.empty?
+      end
+      "{\"db_path\":#{Json.str(db)},\"trace_count\":#{traces.length},\"traces\":[#{traces.join(",")}]}"
+    end
+
+    #: (String, String, String, String) -> String
+    def capture_trace_regression(dir, db_path, trace_id, function)
+      ws = workspace(dir)
+      db = resolve_db(ws, db_path)
+      ensure_spans(db)
+      raw = trace_id.strip.downcase
+      raise("trace_id '#{raw}' must be hexadecimal") if !raw.empty? && !hex?(raw)
+      trace = raw.empty? ? latest_trace(db) : resolve_trace(db, raw)
+      rows = Sqlite.query_rows!(db, "SELECT trace_id, span_id, parent_span_id, service_name, name, kind, start_time_unix_nano, end_time_unix_nano, duration_us, status_code, status_message, attributes_json FROM otel_spans WHERE trace_id = ?1 ORDER BY start_time_unix_nano ASC, id ASC", ["#{trace}"])
+      raise("no spans found for trace '#{trace}'") if rows.empty?
+      first = rows[0] || []
+      root = rows.find { |r| (r[2] || "").empty? } || first
+      service = root[3] || ""
+      root_name = root[4] || ""
+      error_count = rows.select { |r| (r[9] || "") == "2" }.length
+      head = trace[0, 16] || ""
+      canonical = "#{trace}\n"
+      rows.each { |r| canonical = "#{canonical}#{r[1] || ""}|#{r[4] || ""}\n" }
+      hashed = Crypto.sha256_hex(canonical)[0, 16] || ""
+      seed_hex = if head.length == 16 && hex?(head) && head != "0000000000000000"
+        head
+      else
+        hashed
+      end
+      payload_src = "#{trace}\n"
+      rows.each do |r|
+        payload_src = "#{payload_src}#{r[1] || ""}|#{r[2] || ""}|#{r[4] || ""}|#{r[3] || ""}|#{r[5] || ""}|#{r[8] || ""}|#{r[9] || ""}|#{r[11] || ""}\n"
+      end
+      cut = payload_src[0, 4096] || ""
+      payload = Crypto.hex_encode(cut)[0, 8192] || ""
+      req = function.strip
+      fn_src = req.empty? ? "#{root_name}" : req
+      fname = sanitize(fn_src)
+      sid = short_id(trace, seed_hex)
+      rel = "laws/regressions/trace_#{sid}.json"
+      full = Path.join(ws, rel)
+      parent = Path.parent(full)
+      Fs.mkdir_p!(parent || "") if parent.present?
+      steps0 = rows.length * 100
+      steps = steps0 > 256 ? steps0 : 256
+      items = rows.map { |r| span_json(r) }
+      body = "{\n  \"seed\": \"0x#{seed_hex}\",\n  \"fn\": \"#{Json.escape(fname)}\",\n  \"steps\": #{steps},\n  \"payload_hex\": \"#{payload}\",\n  \"trace_id\": \"#{Json.escape(trace)}\",\n  \"service\": \"#{Json.escape(service)}\",\n  \"root_span\": \"#{Json.escape(root_name)}\",\n  \"span_count\": #{rows.length},\n  \"error_count\": #{error_count},\n  \"spans\": [#{items.join(",\n    ")}]\n}\n"
+      Fs.write!(full, body)
+      "{\"written\":#{Json.str(rel)},\"trace_id\":#{Json.str(trace)},\"seed\":\"0x#{seed_hex}\",\"span_count\":#{rows.length},\"error_count\":#{error_count}}"
+    end
+  end
+end

@@ -1,0 +1,139 @@
+fragment dsl: :shared do
+  # Standalone compiled :front HTTP edge proxy (`sokuryu thrust`).
+
+  helper :thrust_upstream_error, args: [:string], returns: :string do |raw|
+    up = raw.strip
+    return "thrust upstream URL cannot be blank" if up.empty?
+    if up.include?(" ") || up.include?("\t") || up.include?("\n") || up.include?("\r")
+      return "thrust upstream '#{up}' must not contain whitespace"
+    end
+    lower = up.downcase
+    rest = if lower.start_with?("https://")
+      up[8, up.length] || ""
+    elsif lower.start_with?("http://")
+      up[7, up.length] || ""
+    else
+      return "thrust upstream '#{up}' must start with http:// or https://"
+    end
+    host_part = rest.split("/")[0] || ""
+    if host_part.strip.empty? || host_part.start_with?(":")
+      return "thrust upstream '#{up}' is missing a host"
+    end
+    ""
+  end
+
+  helper :thrust_validate_upstream, args: [:string], returns: :string do |raw|
+    err = thrust_upstream_error(raw)
+    raise(err) unless err.empty?
+    raw.strip
+  end
+
+  helper :thrust_config_error, args: [:i64, :i64], returns: :string do |port, cache_mb|
+    return "thrust port #{port} must be between 1 and 65535" if port < 1 || port > 65535
+    return "thrust cache_mb #{cache_mb} must be >= 0" if cache_mb < 0
+    ""
+  end
+
+  helper :thrust_application_rbst, args: [:i64, :i64], returns: :string do |port, cache_mb|
+    err = thrust_config_error(port, cache_mb)
+    raise(err) unless err.empty?
+    [
+      "application \"sokuryu_thrust\", version: \"0.1.0\" do",
+      "  set :rust, :none",
+      "  set :port, #{port}",
+      "  use_layer :front, enabled: :front, cache_mb: #{cache_mb}",
+      "  proxy_fallback env: \"UPSTREAM_URL\"",
+      "end",
+      ""
+    ].join("\n")
+  end
+
+  helper :sokuryu_thrust, args: [:string, :string, :i64, :string, :i64, :string, :bool, :bool, :bool, :bool], returns: :string do |dir, upstream, port, bind, cache_mb, out_dir, emit_only, release, locked, offline|
+    up = thrust_validate_upstream(upstream)
+    rbst_src = thrust_application_rbst(port, cache_mb)
+    out = out_dir.strip.empty? ? Path.join(Path.join(dir, "build"), "thrust") : out_dir.strip
+    rbst_path = Path.join(out, "thrust.rbst")
+    GenHelpers.write_file(rbst_path, rbst_src)
+
+    crate_dir = Path.join(out, "crate")
+    bin = cmd_r2r_bin()
+    env_pairs = cmd_lock_env(dir)
+    code = Proc.status_with_env!(bin, ["build", "--emit-only", rbst_path, "-o", crate_dir], env_pairs)
+    raise("thrust emit failed for #{rbst_path} (exit status: #{code})") if code != 0
+    return "emitted #{rbst_path} -> #{crate_dir}" if emit_only
+
+    lock_path = Path.join(crate_dir, "Cargo.lock")
+    manifest = Path.join(crate_dir, "Cargo.toml")
+    emitted_lock = cmd_manifest_emitted_lock?(crate_dir)
+    stale_lock = Fs.is_file?(lock_path) && !emitted_lock && Fs.mtime_ms!(manifest) > Fs.mtime_ms!(lock_path)
+    if !Fs.is_file?(lock_path) || stale_lock
+      Fs.remove_file!(lock_path) if Fs.is_file?(lock_path)
+      gargs = ["generate-lockfile", "--manifest-path", manifest]
+      gargs << "--offline" if offline
+      gcode = Proc.status_with_env!("cargo", gargs, [])
+      raise("cargo generate-lockfile failed for #{manifest} (exit status: #{gcode})") if gcode != 0
+    end
+
+    bargs = cmd_build_cargo_args(manifest, release, false, locked, offline, emitted_lock)
+    bcode = Proc.status_with_env!("cargo", bargs, [])
+    raise("cargo build failed for #{manifest} (exit status: #{bcode})") if bcode != 0
+
+    name = cmd_cargo_bin_name(manifest)
+    raise("could not determine binary name from #{manifest}") if name.empty?
+    target_raw = Env.get_or("CARGO_TARGET_DIR", "").strip
+    target_dir = target_raw.empty? ? Path.join(crate_dir, "target") : target_raw
+    profile = release ? "release" : "debug"
+    bin_path = Path.join(Path.join(target_dir, profile), name)
+
+    run_env = ["PORT=#{port}", "UPSTREAM_URL=#{up}"]
+    bind_s = bind.strip
+    run_env << "BIND=#{bind_s}" unless bind_s.empty?
+    scode = Proc.status_with_env!(bin_path, [], run_env)
+    raise("thrust exited with exit status: #{scode}") if scode != 0
+    "thrust exited cleanly"
+  end
+
+  helper :thrust_run_laws, args: [], returns: :bool do
+    tmp = Path.join(Env.temp_dir(), "sokuryu-thrust-law-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}")
+    Fs.mkdir_p!(tmp)
+
+    sokuryu_new("edge_app", tmp, "sqlite", false)
+    app_dir = Path.join(tmp, "edge_app")
+    app_src = Fs.read!(Path.join(Path.join(app_dir, "config"), "application.rbst"))
+    raise("new app missing :front") unless app_src.include?("use_layer :front, enabled: :front, cache_mb: 64")
+    readme = Fs.read!(Path.join(app_dir, "README.md"))
+    raise("new README missing FRONT=0") unless readme.include?("FRONT=0") && readme.include?("sokuryu thrust")
+
+    src_64 = thrust_application_rbst(8080, 64)
+    raise("thrust 64MB missing :front") unless src_64.include?("use_layer :front, enabled: :front, cache_mb: 64")
+    raise("thrust 64MB missing proxy_fallback") unless src_64.include?("proxy_fallback env: \"UPSTREAM_URL\"")
+    raise("thrust 64MB missing :rust, :none") unless src_64.include?("set :rust, :none")
+    raise("thrust 64MB missing port") unless src_64.include?("set :port, 8080")
+    src_0 = thrust_application_rbst(3001, 0)
+    raise("thrust 0MB missing cache_mb: 0") unless src_0.include?("cache_mb: 0")
+    raise("port 0 must fail") if thrust_config_error(0, 64).empty?
+    raise("port 70000 must fail") if thrust_config_error(70000, 64).empty?
+    raise("negative cache_mb must fail") if thrust_config_error(8080, -1).empty?
+
+    raise("http upstream failed") unless thrust_validate_upstream("  http://127.0.0.1:3000 ") == "http://127.0.0.1:3000"
+    raise("https upstream failed") unless thrust_validate_upstream("https://example.com") == "https://example.com"
+    raise("ftp must fail") if thrust_upstream_error("ftp://example.com").empty?
+    raise("blank must fail") if thrust_upstream_error("   ").empty?
+    raise("missing host must fail") if thrust_upstream_error("http://").empty?
+
+    if !McpTools.r2r_bin.empty?
+      out_dir = Path.join(tmp, "thrust_out")
+      res = sokuryu_thrust(tmp, "http://127.0.0.1:3000", 8080, "127.0.0.1", 64, out_dir, true, false, false, false)
+      raise("emit result mismatch: #{res}") unless res.include?("emitted ")
+      rbst_path = Path.join(out_dir, "thrust.rbst")
+      raise("missing thrust.rbst") unless Fs.is_file?(rbst_path)
+      _chk = cmd_run_capture(cmd_r2r_bin(), ["check", rbst_path])
+      crate_dir = Path.join(out_dir, "crate")
+      raise("missing Cargo.toml") unless Fs.is_file?(Path.join(crate_dir, "Cargo.toml"))
+      raise("missing src/main.rs") unless Fs.is_file?(Path.join(Path.join(crate_dir, "src"), "main.rs"))
+    end
+
+    Fs.remove_dir_all!(tmp)
+    true
+  end
+end

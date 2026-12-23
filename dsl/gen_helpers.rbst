@@ -1,0 +1,389 @@
+fragment dsl: :shared do
+  # Shared code-generation vocabulary for the Sokuryu CLI and MCP surface:
+  # identifier casing, filesystem probes, declaration rewriting, and type maps.
+  module GenHelpers
+    extend self
+
+    # True for one lowercase ASCII letter.
+    #: (String) -> bool
+    def lower?(c)
+      c.length == 1 && "abcdefghijklmnopqrstuvwxyz".include?(c)
+    end
+
+    # True for one uppercase ASCII letter.
+    #: (String) -> bool
+    def upper?(c)
+      c.length == 1 && "ABCDEFGHIJKLMNOPQRSTUVWXYZ".include?(c)
+    end
+
+    # True for one ASCII digit.
+    #: (String) -> bool
+    def digit?(c)
+      c.length == 1 && "0123456789".include?(c)
+    end
+
+    # True for one ASCII letter or digit.
+    #: (String) -> bool
+    def alnum?(c)
+      lower?(c) || upper?(c) || digit?(c)
+    end
+
+    # Lowercase letter or digit: the alphabet generated names may use.
+    #: (String) -> bool
+    def lower_alnum?(c)
+      lower?(c) || digit?(c)
+    end
+
+    # Drop every leading and trailing copy of `ch`.
+    #: (String, String) -> String
+    def trim_char(s, ch)
+      chars = s.chars
+      first = -1
+      last = -1
+      (0...chars.length).each do |i|
+        c = chars[i] || ""
+        next if c == ch
+        first = i if first < 0
+        last = i
+      end
+      first < 0 ? "" : (s[first, last - first + 1] || "")
+    end
+
+    # True when `s` is snake_case and starts with a lowercase letter.
+    #: (String) -> bool
+    def valid_snake_ident?(s)
+      return false if s.empty?
+      return false unless lower?(s[0, 1] || "")
+      s.chars.all? { |c| lower?(c) || digit?(c) || c == "_" }
+    end
+
+    # "HTTPServer", "http-server", and "http server" all become "http_server".
+    #: (String) -> String
+    def snake(name)
+      out = ""
+      prev_lower = false
+      name.chars.each do |c|
+        if !alnum?(c)
+          out = "#{out}_" unless out.end_with?("_")
+          prev_lower = false
+          next
+        end
+        if upper?(c) && prev_lower
+          out = "#{out}_#{c.downcase}"
+        else
+          out = "#{out}#{c.downcase}"
+        end
+        prev_lower = lower?(c) || digit?(c)
+      end
+      trim_char(out, "_")
+    end
+
+    # snake_case -> CamelCase.
+    #: (String) -> String
+    def camel(name)
+      parts = snake(name).split("_").reject { |p| p.empty? }
+      parts.map { |p| "#{(p[0, 1] || "").upcase}#{p[1, p.length] || ""}" }.join("")
+    end
+
+    # Model plural for a name, keeping endings that are already plural.
+    #: (String) -> String
+    def plural_of(name)
+      if name.end_with?("y") && !name.end_with?("ay") && !name.end_with?("ey") && !name.end_with?("oy")
+        "#{name[0, name.length - 1] || ""}ies"
+      elsif name.end_with?("ss") || name.end_with?("us") || name.end_with?("is") ||
+            name.end_with?("x") || name.end_with?("z") || name.end_with?("ch") || name.end_with?("sh")
+        "#{name}es"
+      elsif name.end_with?("s")
+        name
+      else
+        "#{name}s"
+      end
+    end
+
+    # Plural used for MCP tool names: a trailing "y" becomes "ies".
+    #: (String) -> String
+    def mcp_plural_of(name)
+      return name if name.end_with?("s")
+      return "#{name[0, name.length - 1] || ""}ies" if name.end_with?("y")
+      "#{name}s"
+    end
+
+    # The application manifest: config/application.rbst when present, else root.
+    #: (String) -> String
+    def app_file(root)
+      nested = Path.join(Path.join(root, "config"), "application.rbst")
+      Fs.is_file?(nested) ? nested : Path.join(root, "application.rbst")
+    end
+
+    # The declared application name, else a snake_case form of the directory.
+    #: (String) -> String
+    def read_app_name(root)
+      text = Fs.read(app_file(root)).ok || ""
+      found = ""
+      text.lines.each do |line|
+        t = line.strip
+        next unless t.start_with?("application \"")
+        rest = t[13, t.length] || ""
+        quote = rest.index("\"")
+        name = ""
+        name = rest[0, quote] || "" unless quote.nil?
+        next if name.empty?
+        found = name
+        break
+      end
+      return found unless found.empty?
+      app = snake(Path.file_name(root) || "")
+      app.empty? ? "sokuryu_app" : app
+    end
+
+    # Resolve workspace input: blank means "."; the directory must exist.
+    #: (String) -> String
+    def workspace(dir)
+      raise("workspace dir contains NUL byte") if dir.include?("\0")
+      path = dir.strip.empty? ? "." : dir.strip
+      raise("workspace directory `#{path}` does not exist") unless Fs.is_dir?(path)
+      path
+    end
+
+    # Storage backend declared by the application manifest.
+    #: (String) -> String
+    def detect_backend(root)
+      text = Fs.read(app_file(root)).ok || ""
+      return "mysql" if text.include?("database :mysql")
+      return "postgres" if text.include?("database :postgres")
+      "sqlite"
+    end
+
+    # Write `body` to `path`, creating parent directories as needed.
+    #: (String, String) -> bool
+    def write_file(path, body)
+      parent = Path.parent(path) || ""
+      Fs.mkdir_p!(parent) unless parent.empty?
+      Fs.write!(path, body)
+      true
+    end
+
+    # Insert a use_dsl line after the last top-level declaration; false if present.
+    #: (String, String) -> bool
+    def add_use_dsl(root, rel)
+      path = app_file(root)
+      text = Fs.read!(path)
+      return false if text.include?(rel)
+      lines = text.lines
+      anchor = -1
+      do_at = -1
+      lines.each_with_index do |line, i|
+        t = line.lstrip
+        next if t.start_with?("#")
+        anchor = i if t.start_with?("schema ") || t.start_with?("migrations ") || t.start_with?("database ")
+        do_at = i if do_at < 0 && t.include?(" do")
+      end
+      at = anchor >= 0 ? anchor + 1 : (do_at >= 0 ? do_at + 1 : lines.length)
+      head = lines.take(at)
+      tail = lines.drop(at)
+      updated = head.append("  use_dsl \"#{rel}\"").concat(tail).join("\n")
+      Fs.write!(path, "#{updated}\n")
+      true
+    end
+
+    # Insert the snippet immediately before the file's closing end line.
+    #: (String, String) -> String
+    def insert_before_end(src, snippet)
+      lines = src.lines
+      end_at = -1
+      lines.each_with_index do |line, i|
+        end_at = i if line.strip == "end"
+      end
+      raise("source has no closing end") if end_at < 0
+      head = lines.take(end_at)
+      tail = lines.drop(end_at)
+      "#{head.append(snippet.rstrip).concat(tail).join("\n")}\n"
+    end
+
+    # True when a non-comment line starts with the prefix.
+    #: (String, String) -> bool
+    def has_decl_prefix?(src, prefix)
+      src.lines.any? { |line| !line.lstrip.start_with?("#") && line.lstrip.start_with?(prefix) }
+    end
+
+    # Leading integer of the string, ignoring any suffix; 0 when it has no digits.
+    #: (String) -> i64
+    def parse_uint_prefix(s)
+      acc = 0
+      s.chars.each do |c|
+        break unless digit?(c)
+        acc = acc * 10 + ("0123456789".index(c) || 0)
+      end
+      acc
+    end
+
+    # One past the highest numbered SQL migration in the directory.
+    #: (String) -> i64
+    def next_migration_num(dir)
+      names = Fs.read_dir(dir).ok || []
+      best = 0
+      names.each do |name|
+        next unless name.end_with?(".sql")
+        underscore = name.index("_")
+        prefix = underscore.nil? ? name : (name[0, underscore] || "")
+        value = parse_uint_prefix(prefix)
+        best = value if value > best
+      end
+      best + 1
+    end
+
+    #: (i64) -> String
+    def pad3(n)
+      pad(n, 3)
+    end
+
+    #: (i64) -> String
+    def pad4(n)
+      pad(n, 4)
+    end
+
+    # Left-pad the number with zeros to the given digit width.
+    #: (i64, i64) -> String
+    def pad(n, width)
+      s = "#{n}"
+      zeros = ""
+      (s.length...width).each { |_i| zeros = "#{zeros}0" }
+      "#{zeros}#{s}"
+    end
+
+    # Split a comma-separated CLI value, trimming blanks.
+    #: (String) -> Array[String]
+    def split_csv(raw)
+      raw.split(",").map { |s| s.strip }.reject { |s| s.empty? }
+    end
+
+    # Append the value unless the list already holds it.
+    #: (Array[String], String) -> Array[String]
+    def push_unique(items, val)
+      items.include?(val) ? items : items.append(val)
+    end
+
+    # Symbols already declared on a pack-style directive line.
+    #: (String) -> Array[String]
+    def parse_existing_syms(line)
+      open_at = line.index("[")
+      return [] if open_at.nil?
+      rest = line[open_at + 1, line.length] || ""
+      close_at = rest.index("]")
+      return [] if close_at.nil?
+      inner = line[open_at + 1, close_at] || ""
+      syms = []
+      inner.split(",").each do |part|
+        v = part.strip.gsub("\"", "").strip
+        sym = v.sub(/\A:+/, "")
+        syms << sym unless sym.empty? || syms.include?(sym)
+      end
+      syms
+    end
+
+    # A rendered symbol list such as [:a, :b], or [] when empty.
+    #: (Array[String]) -> String
+    def format_sym_list(syms)
+      return "[]" if syms.empty?
+      "[#{syms.map { |s| ":#{s}" }.join(", ")}]"
+    end
+
+    # Rewrite (or insert) a keyword symbol-list directive with the additions merged in.
+    #: (String, String, Array[String]) -> String
+    def merge_sym_list_directive(src, keyword, added)
+      lines = src.lines
+      prefix = "#{keyword} "
+      target = -1
+      pack_at = -1
+      lines.each_with_index do |line, i|
+        t = line.lstrip
+        next if t.start_with?("#")
+        target = i if target < 0 && (t.start_with?(prefix) || t.start_with?("#{keyword}["))
+        pack_at = i if pack_at < 0 && t.start_with?("pack :")
+      end
+      if target >= 0
+        line = lines[target] || ""
+        indent = line[0, line.length - line.lstrip.length] || ""
+        syms = parse_existing_syms(line)
+        added.each { |s| syms = push_unique(syms, s) }
+        head = lines.take(target)
+        tail = lines.drop(target + 1)
+        "#{head.append("#{indent}#{keyword} #{format_sym_list(syms)}").concat(tail).join("\n")}\n"
+      else
+        at = pack_at >= 0 ? pack_at + 1 : 0
+        head = lines.take(at)
+        tail = lines.drop(at)
+        "#{head.append("  #{keyword} #{format_sym_list(added)}").concat(tail).join("\n")}\n"
+      end
+    end
+
+    # Parse a CLI boolean flag, naming the flag when the value is not a boolean.
+    #: (String, String) -> bool
+    def parse_bool_flag(raw, flag_name)
+      if raw == "true" || raw == "1" || raw == "yes"
+        true
+      elsif raw == "false" || raw == "0" || raw == "no"
+        false
+      else
+        raise("invalid boolean '#{raw}' for #{flag_name}: (expected true or false)")
+      end
+    end
+
+    # Validate name:type field specs into normalised name:type pairs.
+    #: (Array[String]) -> Array[String]
+    def parse_fields(items)
+      out = []
+      items.each do |raw|
+        item = raw.strip
+        next if item.empty?
+        colon = item.index(":")
+        raise("field '#{item}' must be name:type") if colon.nil?
+        name = snake((item[0, colon] || "").strip)
+        ok = !name.empty? && name.chars.all? { |c| lower?(c) || digit?(c) || c == "_" }
+        raise("invalid field name '#{name}'") unless ok
+        ty_raw = (item[colon + 1, item.length] || "").strip
+        ty = field_type(ty_raw)
+        raise("unknown field type '#{ty_raw}' (expected string, text, integer, float, or boolean)") if ty.empty?
+        out << "#{name}:#{ty}"
+      end
+      out
+    end
+
+    # Canonical column type for one accepted field-type spelling.
+    #: (String) -> String
+    def field_type(raw)
+      return "string" if raw == "string" || raw == "text" || raw == "string?"
+      return "i64" if raw == "integer" || raw == "int" || raw == "i64"
+      return "f64" if raw == "float" || raw == "f64" || raw == "double"
+      return "bool" if raw == "boolean" || raw == "bool"
+      ""
+    end
+
+    # SQL column type for a normalised field type and storage backend.
+    #: (String, String) -> String
+    def sql_type(ty, backend)
+      case ty
+      when "string" then (backend == "mysql" || backend == "postgres") ? "VARCHAR(255)" : "TEXT"
+      when "i64" then (backend == "mysql" || backend == "postgres") ? "BIGINT" : "INTEGER"
+      when "f64"
+        return "DOUBLE" if backend == "mysql"
+        return "DOUBLE PRECISION" if backend == "postgres"
+        "REAL"
+      when "bool"
+        return "TINYINT(1)" if backend == "mysql"
+        return "BOOLEAN" if backend == "postgres"
+        "INTEGER"
+      else "TEXT"
+      end
+    end
+
+    # Rust scalar name for a normalised field type.
+    #: (String) -> String
+    def rust_ish(ty)
+      return "i64" if ty == "i64"
+      return "f64" if ty == "f64"
+      return "bool" if ty == "bool"
+      "string"
+    end
+  end
+end

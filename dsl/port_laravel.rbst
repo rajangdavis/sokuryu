@@ -1,0 +1,399 @@
+fragment dsl: :shared do
+  # Laravel legacy-repo inventory: routes, resources, models, views, packages, hooks.
+  struct :PrefixGroup do
+    field :depth, :i64; field :prefix, :string
+  end
+
+  struct :RouteScan do
+    field :routes, :string_list; field :resources, :string_list; field :containers, :string_list
+  end
+
+  struct :ComposerDeps do
+    field :req, :string_list
+    field :req_dev, :string_list
+
+    #: (String) -> bool
+    def has?(pkg)
+      req.include?(pkg) || req_dev.include?(pkg)
+    end
+  end
+
+  struct :PackageScan do
+    field :auth, :string_list; field :frontend, :string_list; field :dynamic, :string_list; field :queue, :"string?"
+  end
+
+  struct :CodeScan do
+    field :skipped, :i64; field :sanctum, :bool; field :flags, :string_list
+  end
+
+  module PortLaravel
+    extend self
+
+    # Inventory a Laravel checkout rooted at canon_root.
+    #: (String) -> Inventory
+    def analyze(canon_root)
+      inv = Inventory.new(substrate: "laravel")
+      %w[routes/web.php routes/api.php].each do |rel|
+        read = PortShared.read_text(canon_root, rel)
+        inv.skipped_files += 1 if read.skipped?
+        next unless read.ok?
+        scan = scan_routes(read.content)
+        inv.routes = inv.routes.concat(scan.routes).uniq.take(200)
+        inv.resources = inv.resources.concat(scan.resources).uniq.take(200)
+        inv.containers = inv.containers.concat(scan.containers).uniq.take(200)
+      end
+      channels = PortShared.read_text(canon_root, "routes/channels.php")
+      inv.skipped_files += 1 if channels.skipped?
+      inv.channels = channel_names(channels.content).uniq.take(200) if channels.ok?
+      migrations = PortShared.walk_files(canon_root, "database/migrations", false, ".php")
+      inv.migrations = migrations.files.length
+      inv.skipped_files = inv.skipped_files + migrations.skipped
+      migrations.files.each do |rel|
+        read = PortShared.read_text(canon_root, rel)
+        inv.skipped_files += 1 if read.skipped?
+        next unless read.ok?
+        created_tables(read.content).each { |table| inv.tables << table }
+      end
+      inv.tables = inv.tables.uniq.take(200)
+      models_dir = Path.join(canon_root, "app/Models")
+      models = if !Fs.is_symlink?(models_dir) && Fs.is_dir?(models_dir)
+        PortShared.walk_files(canon_root, "app/Models", true, ".php")
+      else
+        PortShared.walk_files(canon_root, "app", false, ".php")
+      end
+      inv.models = PortShared.file_stems(models.files)
+      controllers = PortShared.walk_files(canon_root, "app/Http/Controllers", true, ".php")
+      inv.controllers = PortShared.file_stems(controllers.files)
+      requests = PortShared.walk_files(canon_root, "app/Http/Requests", true, ".php")
+      inv.requests = PortShared.file_stems(requests.files)
+      views = PortShared.walk_files(canon_root, "resources/views", true, ".blade.php")
+      inv.views = views.files.length
+      jobs = PortShared.walk_files(canon_root, "app/Jobs", true, ".php")
+      inv.jobs = PortShared.file_stems(jobs.files)
+      mail = PortShared.walk_files(canon_root, "app/Mail", true, ".php")
+      inv.mailers = PortShared.file_stems(mail.files)
+      policies = PortShared.walk_files(canon_root, "app/Policies", true, ".php")
+      inv.policies = PortShared.file_stems(policies.files)
+      events = PortShared.walk_files(canon_root, "app/Events", true, ".php")
+      inv.events = PortShared.file_stems(events.files)
+      inv.skipped_files = inv.skipped_files + models.skipped + controllers.skipped +
+        requests.skipped + views.skipped + jobs.skipped + mail.skipped +
+        policies.skipped + events.skipped
+      composer = PortShared.read_text(canon_root, "composer.json")
+      inv.skipped_files += 1 if composer.skipped?
+      if composer.ok?
+        packages = package_scan(composer_deps(composer.content))
+        inv.auth = inv.auth.concat(packages.auth).uniq.take(200)
+        inv.frontend = inv.frontend.concat(packages.frontend).uniq.take(200)
+        inv.dynamic = inv.dynamic.concat(packages.dynamic)
+        inv.queue = packages.queue
+      end
+      db = ""
+      %w[.env .env.example].each do |rel|
+        break if !db.empty?
+        read = PortShared.read_text(canon_root, rel)
+        inv.skipped_files += 1 if read.skipped?
+        db = db_line(read.content.lines, true) || "" if read.ok?
+      end
+      if db.empty?
+        read = PortShared.read_text(canon_root, "config/database.php")
+        inv.skipped_files += 1 if read.skipped?
+        db = db_line(read.content.lines, false) || "" if read.ok?
+      end
+      inv.database = db.empty? ? nil : db
+      code = scan_code(canon_root, models.files.concat(controllers.files).concat(jobs.files), inv.auth)
+      inv.skipped_files = inv.skipped_files + code.skipped
+      inv.auth = PortShared.push_unique(inv.auth, "sanctum") if code.sanctum && !inv.auth.include?("sanctum")
+      code.flags.each do |flag|
+        inv.dynamic = PortShared.push_unique(inv.dynamic, "#{flag} in app code")
+      end
+      inv.dynamic = inv.dynamic.sort.uniq.take(200)
+      inv
+    end
+
+    def strip_comment(line)
+      out = ""
+      quote = ""
+      escaped = false
+      slash = false
+      line.chars.each do |ch|
+        if escaped
+          out += ch
+          escaped = false
+          next
+        end
+        if !quote.empty?
+          if ch == "\\"
+            escaped = true
+          elsif ch == quote
+            quote = ""
+          end
+          out += ch
+          next
+        end
+        if ch == "/" && slash
+          out = out[0, out.length - 1] || ""
+          break
+        end
+        slash = ch == "/"
+        quote = ch if ch == "\"" || ch == "'"
+        out += ch
+      end
+      out
+    end
+
+    def decl(line, prefix)
+      at = line.index(prefix)
+      return nil if at.nil?
+      name = PortShared.first_quoted(line[at + prefix.length, line.length] || "")
+      return nil if name.nil?
+      return nil if name.empty?
+      name
+    end
+
+    def prefix_decl(line)
+      direct = decl(line, "Route::prefix(")
+      return direct if !direct.nil?
+      decl(line, "->prefix(")
+    end
+
+    def join_pending(prev, pen)
+      return pen if prev.empty?
+      PortShared.join_prefix([prev, pen], "").delete_prefix("/")
+    end
+
+    # Route::get('') is a prefix-root route, so a missing quote stays distinct.
+    def route_line(line, active)
+      route = ""
+      %w[Route::get(|GET Route::post(|POST Route::put(|PUT Route::patch(|PATCH Route::delete(|DELETE Route::any(|ANY].each do |pair|
+        bits = pair.split("|")
+        head = bits[0] || ""
+        at = line.index(head)
+        next if at.nil?
+        target = PortShared.first_quoted(line[at + head.length, line.length] || "")
+        route = "#{bits[1] || ""} #{PortShared.join_prefix(active, target)}" if !target.nil?
+        break
+      end
+      route.empty? ? nil : route
+    end
+
+    def scan_routes(src)
+      scan = RouteScan.new
+      depth = 0
+      pending = ""
+      groups = [PrefixGroup.new(depth: 0, prefix: "")]
+      src.lines.each do |raw|
+        line = strip_comment(raw).strip
+        next if line.empty?
+        prefix = prefix_decl(line)
+        if !prefix.nil?
+          scan.containers << "prefix:#{prefix}"
+          pending = join_pending(pending, prefix)
+        end
+        scan.containers << "middleware group" if line.include?("Route::middleware(") || line.include?("->middleware(")
+        scan.containers << "route group" if line.include?("Route::group(")
+        scan.containers << "domain route" if line.include?("Route::domain(") || line.include?("->domain(")
+        active = groups.map { |g| g.prefix }.append(pending)
+        route = route_line(line, active)
+        name = decl(line, "Route::resource(")
+        api = decl(line, "Route::apiResource(")
+        if !route.nil?
+          scan.routes << route
+        elsif !name.nil?
+          scan.resources << name
+          scan.routes << "RESOURCES #{PortShared.join_prefix(active, name)}"
+        elsif !api.nil?
+          scan.resources << api
+          scan.routes << "API RESOURCES #{PortShared.join_prefix(active, api)}"
+        end
+        opened = false
+        quote = ""
+        escaped = false
+        line.chars.each do |ch|
+          if !quote.empty?
+            if escaped
+              escaped = false
+            elsif ch == "\\"
+              escaped = true
+            elsif ch == quote
+              quote = ""
+            end
+            next
+          end
+          if ch == "\"" || ch == "'"
+            quote = ch
+            next
+          end
+          if ch == "{"
+            depth += 1
+            opened = true
+            if !pending.empty?
+              groups << PrefixGroup.new(depth: depth, prefix: "#{pending}")
+              pending = ""
+            end
+          elsif ch == "}"
+            depth -= 1
+            depth = 0 if depth < 0
+            groups = groups.reject { |g| g.depth > depth }
+          elsif ch == ";"
+            pending = "" if !opened
+          end
+        end
+      end
+      scan
+    end
+
+    def channel_names(src)
+      src.lines.map { |raw| decl(strip_comment(raw).strip, "Broadcast::channel(") }.compact
+    end
+
+    def created_tables(src)
+      head = "Schema::create("
+      src.lines.map do |line|
+        at = line.index(head)
+        if at.nil?
+          nil
+        else
+          PortShared.first_quoted(line[at + head.length, line.length] || "")
+        end
+      end.compact
+    end
+
+    def package?(token)
+      token.include?("/") && token.match?(/\A[a-zA-Z0-9._\/-]+\z/)
+    end
+
+    # composer.json read as raw text: one linear pass that survives truncated JSON.
+    def composer_deps(src)
+      deps = ComposerDeps.new
+      depth = 0
+      section = ""
+      expect = ""
+      token = ""
+      in_string = false
+      escaped = false
+      awaiting = false
+      src.chars.each do |ch|
+        if in_string
+          if escaped
+            token += ch
+            escaped = false
+          elsif ch == "\\"
+            escaped = true
+          elsif ch == "\""
+            in_string = false
+            awaiting = true
+          else
+            token += ch
+          end
+          next
+        end
+        if awaiting
+          next if ch.strip.empty?
+          awaiting = false
+          if ch == ":"
+            if depth == 1
+              if token == "require"
+                expect = "require"
+              elsif token == "require-dev"
+                expect = "require-dev"
+              else
+                expect = ""
+              end
+            elsif depth == 2 && !section.empty? && package?(token)
+              if section == "require"
+                deps.req << token
+              else
+                deps.req_dev << token
+              end
+            end
+            next
+          end
+        end
+        if ch == "{"
+          depth += 1
+          if depth == 2
+            section = expect
+            expect = ""
+          end
+        elsif ch == "}"
+          section = "" if depth == 2
+          depth -= 1
+          depth = 0 if depth < 0
+        elsif ch == ","
+          expect = "" if depth == 1
+        elsif ch == "\""
+          in_string = true
+          token = ""
+        end
+      end
+      deps
+    end
+
+    def package_scan(deps)
+      scan = PackageScan.new
+      scan.auth << "sanctum" if deps.req.include?("laravel/sanctum")
+      scan.auth << "passport" if deps.req.include?("laravel/passport")
+      scan.auth << "breeze" if deps.has?("laravel/breeze")
+      scan.auth << "fortify" if deps.req.include?("laravel/fortify")
+      if deps.req.include?("laravel/reverb")
+        scan.queue = "reverb"
+        scan.dynamic << "laravel/reverb realtime"
+      end
+      scan.queue = "horizon" if deps.req.include?("laravel/horizon") && !deps.req.include?("laravel/reverb")
+      if deps.req.include?("livewire/livewire")
+        scan.frontend << "livewire"
+        scan.dynamic << "livewire reactive components"
+      end
+      scan.frontend << "inertia" if deps.req.include?("inertiajs/inertia-laravel")
+      labels = ["filament/filament|filament admin panel", "spatie/laravel-permission|spatie permission runtime authz", "laravel/telescope|telescope introspection", "laravel/octane|octane runtime", "stancl/tenancy|multi-tenant runtime", "spatie/laravel-medialibrary|media library hooks", "laravel/cashier|billing integration"]
+      labels.each do |pair|
+        bits = pair.split("|")
+        scan.dynamic << (bits[1] || "") if deps.req.include?(bits[0] || "")
+      end
+      scan.dynamic = scan.dynamic.uniq
+      scan.auth = scan.auth.uniq
+      scan.frontend = scan.frontend.uniq
+      scan
+    end
+
+    def scan_code(canon_root, files, auth)
+      scan = CodeScan.new
+      files.each do |rel|
+        read = PortShared.read_text(canon_root, rel)
+        scan.skipped += 1 if read.skipped?
+        next unless read.ok?
+        src = read.content
+        trait = src.include?("Laravel\\Sanctum\\HasApiTokens")
+        bare = src.include?("HasApiTokens") && !src.include?("Laravel\\Passport") && !auth.include?("passport")
+        scan.sanctum = true if scan.sanctum || trait || bare
+        scan.flags << "model observers" if src.include?("::observe(")
+        scan.flags << "unguarded models" if src.include?("Model::unguard")
+        scan.flags << "runtime macros" if src.include?("::macro(")
+      end
+      scan
+    end
+
+    def db_token(value)
+      low = value.downcase
+      return "postgres" if low.include?("pgsql") || low.include?("postgres")
+      return "mysql" if low.include?("mysql") || low.include?("mariadb")
+      return "sqlite" if low.include?("sqlite")
+      nil
+    end
+
+    def db_line(lines, env_style)
+      found = ""
+      lines.each do |raw|
+        break if !found.empty?
+        line = raw.strip
+        next if env_style && !line.start_with?("DB_CONNECTION=")
+        next if !env_style && !line.include?("DB_CONNECTION")
+        value = env_style ? line.delete_prefix("DB_CONNECTION=") : line
+        token = db_token(value)
+        found = token || "" if !token.nil?
+      end
+      found.empty? ? nil : found
+    end
+  end
+end

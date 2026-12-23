@@ -1,0 +1,17 @@
+# Standalone OTLP/HTTP collector: span ingest plus a zero-JS trace waterfall UI.
+# Build with `make -C sokuryu collector-build` and run the emitted binary.
+
+application "r2r-otel-collector", version: "0.1.0" do
+  set :rust, :none
+  database :sqlite, path: "otel_spans.sqlite3"
+
+  telemetry :otel, service: "r2r-otel-collector", request_id: true, collector: :standalone
+
+  get "/health" do
+    render plain: "ok"
+  end
+
+  get "/" do
+    redirect_to("/sokuryu/traces", status: 302)
+  end
+end

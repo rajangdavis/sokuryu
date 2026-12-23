@@ -1,0 +1,596 @@
+fragment dsl: :shared do
+  # Interactive Sokuryu console (REPL): inspect models/tables/routes/jobs/cache,
+  # run parameterized model reads/writes and SQL, with WAL-safe SQLite sandbox.
+  struct :ConsoleKv do
+    field :key, :string
+    field :value, :string
+  end
+  struct :ConsoleSplit do
+    field :parts, :string_list
+    field :error, :string
+  end
+  struct :ConsoleKvParse do
+    field :pairs, [:ConsoleKv]
+    field :error, :string
+  end
+  struct :ConsoleFileStamp do
+    field :path, :string
+    field :mtime_ms, :i64
+  end
+  struct :ConsoleTableInfo do
+    field :name, :string
+    field :columns, :string_list
+  end
+  struct :ConsoleModelInfo do
+    field :name, :string
+    field :table, :string
+    field :associations, :string_list
+    field :validations, :string_list
+  end
+  struct :ConsoleWorkspace do
+    field :models, [:ConsoleModelInfo]
+    field :tables, [:ConsoleTableInfo]
+    field :file_mtimes, [:ConsoleFileStamp]
+  end
+  struct :ConsoleSession do
+    field :root, :string
+    field :backend, :string
+    field :env_name, :string
+    field :db_path, :string
+    field :sandbox, :bool
+    field :models, [:ConsoleModelInfo]
+    field :tables, [:ConsoleTableInfo]
+    field :file_mtimes, [:ConsoleFileStamp]
+    field :history, :string_list
+  end
+  struct :ConsoleReply do
+    field :output, :string
+    field :should_exit, :bool
+    field :session, :ConsoleSession
+  end
+
+  module ConsoleCmd
+    extend self
+
+    #: (String) -> bool
+    def valid_ident?(name)
+      return false if name.empty?
+      f = name[0, 1] || ""
+      (GenHelpers.lower?(f) || GenHelpers.upper?(f) || f == "_") && name.chars.all? { |c| GenHelpers.alnum?(c) || c == "_" }
+    end
+
+    #: (String) -> Array[ConsoleKv]
+    def parse_kv_pairs(raw)
+      return [] if raw.strip.empty?
+      sp = split_outside_quotes(raw, ",")
+      return [] unless sp.error.empty?
+      res = parse_kv_parts(sp.parts, [], "")
+      res.error.empty? ? res.pairs : []
+    end
+
+    #: (Array[String], Array[Array[String]]) -> String
+    def format_table(headers, rows)
+      return "" if headers.empty?
+      n = headers.length
+      ws = (0...n).map { |i| rows.reduce((headers[i] || "").length) { |m, r| l = (r[i] || "").gsub("\r", " ").gsub("\n", " ").length; l > m ? l : m } }
+      out = [(0...n).map { |i| pad_ch(headers[i] || "", " ", ws[i] || 0) }.join(" | "), (0...n).map { |i| pad_ch("", "-", ws[i] || 0) }.join("-+-")]
+      rows.each { |row| out << (0...n).map { |i| pad_ch((row[i] || "").gsub("\r", " ").gsub("\n", " "), " ", ws[i] || 0) }.join(" | ") }
+      out.join("\n")
+    end
+
+    #: (i64) -> String
+    def utc_iso_from_ms(ms)
+      secs = ms < 0 ? 0 : ms / 1000
+      ds = secs % 86_400
+      z = secs / 86_400 + 719_468
+      era = (z >= 0 ? z : z - 146_096) / 146_097
+      doe = z - era * 146_097
+      yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+      doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+      mp = (5 * doy + 2) / 153
+      day = doy - (153 * mp + 2) / 5 + 1
+      mon = mp < 10 ? mp + 3 : mp - 9
+      yr = yoe + era * 400 + (mon <= 2 ? 1 : 0)
+      ys = yr < 10 ? "000#{yr}" : (yr < 100 ? "00#{yr}" : (yr < 1000 ? "0#{yr}" : "#{yr}"))
+      "#{ys}-#{pad2(mon)}-#{pad2(day)}T#{pad2(ds / 3_600)}:#{pad2((ds % 3_600) / 60)}:#{pad2(ds % 60)}Z"
+    end
+
+    #: (String, bool, String, String) -> ConsoleSession
+    def open_session(dir, sandbox, env_name, db_override)
+      cmd_find_app(dir)
+      backend = cmd_db_backend(dir)
+      ev = env_name.strip.empty? ? "development" : env_name.strip
+      active_db = (Env.get("DATABASE_URL") || "").strip
+      if backend == "sqlite"
+        ov = db_override.strip
+        env_db = Path.join(Path.join(dir, "db"), "#{ev}.sqlite3")
+        live_db = !ov.empty? ? ov : (Fs.is_file?(env_db) ? env_db : Path.join(Path.join(dir, "db"), "development.sqlite3"))
+        raise("database does not exist at #{live_db} (run 'sokuryu db:prepare' first)") unless Fs.is_file?(live_db)
+        active_db = sandbox ? Path.join(Env.temp_dir(), "sokuryu-console-sandbox-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}.sqlite3") : live_db
+        Sqlite.exec!(live_db, "VACUUM INTO ?", [active_db]) if sandbox
+      elsif sandbox
+        raise("--sandbox is only supported for sqlite databases right now")
+      end
+      ws = scan_workspace(dir)
+      ConsoleSession.new(root: dir, backend: backend, env_name: ev, db_path: active_db, sandbox: sandbox, models: ws.models, tables: ws.tables, file_mtimes: ws.file_mtimes, history: [])
+    end
+
+    #: (ConsoleSession) -> bool
+    def close_session(st)
+      [st.db_path, "#{st.db_path}-wal", "#{st.db_path}-shm"].each { |p| Fs.remove_file!(p) if Fs.exists?(p) } if st.sandbox && !st.db_path.empty?
+      true
+    end
+
+    #: (String, bool, String, String, String) -> String
+    def run(dir, sandbox, env_name, eval_expr, db_override)
+      st = open_session(dir, sandbox, env_name, db_override)
+      if !eval_expr.strip.empty?
+        sp = split_outside_quotes(eval_expr, ";\n")
+        unless sp.error.empty?
+          close_session(st)
+          raise("console eval error: #{sp.error}")
+        end
+        outputs = []
+        sp.parts.each do |cmd|
+          r = eval_line(st, cmd)
+          st = r.session
+          outputs << r.output unless r.output.empty?
+          break if r.should_exit
+        end
+        close_session(st)
+        return outputs.join("\n")
+      end
+      tty = Io.tty?()
+      sb_b = st.sandbox ? ", sandbox" : ""
+      sb_p = st.sandbox ? ":sandbox" : ""
+      Io.puts("Loading #{st.env_name} environment (Sokuryu 0.1.0, #{st.backend}#{sb_b})") if tty
+      running = true
+      while running
+        Io.print("sokuryu(#{st.env_name}#{sb_p})> ") if tty
+        Io.flush() if tty
+        line_res = Stdin.read_line
+        if line_res.err?
+          close_session(st)
+          raise(line_res.err || "stdin read error")
+        end
+        line_opt = line_res.ok || nil
+        break if line_opt.nil?
+        r = eval_line(st, line_opt || "")
+        st = r.session
+        Io.puts(r.output) unless r.output.empty?
+        running = false if r.should_exit
+      end
+      close_session(st)
+      ""
+    end
+
+    #: (ConsoleSession, String) -> ConsoleReply
+    def eval_line(st, raw_line)
+      line = raw_line.strip
+      return ConsoleReply.new(output: "", should_exit: false, session: st) if line.empty? || line.start_with?("#")
+      return ConsoleReply.new(output: "", should_exit: true, session: st) if line == "exit" || line == "quit" || line == "\\q"
+      next_hist = st.history.concat([line])
+      return cmd_reload(st, next_hist) if line == "reload!"
+      ns = ConsoleSession.new(root: st.root, backend: st.backend, env_name: st.env_name, db_path: st.db_path, sandbox: st.sandbox, models: st.models, tables: st.tables, file_mtimes: st.file_mtimes, history: next_hist)
+      up = line.upcase
+      sql_head = ["SELECT ", "WITH ", "PRAGMA ", "EXPLAIN ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "DROP ", "ALTER "].any? { |p| up.start_with?(p) }
+      out = if line == "help" || line == "?"
+        "Sokuryu Console Commands:\n  Session:  help | ? | status | env | reload! | history | exit | quit | \\q\n  Inspect:  models | tables | routes [filter] | schema <Model|table> | jobs | cache\n  Read:     <Model>.count | .all[(N)] | .first[(N)] | .last[(N)] | .find(id) | .where(k: v) | .find_by(k: v)\n            <Model>.columns | .associations | .validations | .schema\n  Write:    <Model>.create(k: v, ...) | .update(id, k: v, ...) | .destroy(id) | .delete_all\n  SQL:      sql <QUERY>  (or direct SELECT/WITH/PRAGMA/EXPLAIN/INSERT/UPDATE/DELETE)"
+      elsif line == "status" || line == "env"
+        db_d = st.db_path.empty? ? "(DATABASE_URL unset)" : st.db_path
+        "env: #{st.env_name}\nbackend: #{st.backend}\nsandbox: #{st.sandbox}\ndatabase: #{db_d}\nmodels: #{st.models.length}\ntables: #{st.tables.length}\nfiles: #{st.file_mtimes.length}"
+      elsif line == "history"
+        st.history.empty? ? "history is empty" : (0...st.history.length).map { |i| hi = st.history[i] || ""; "#{i + 1}  #{hi}" }.join("\n")
+      elsif line == "models"
+        st.models.empty? ? "no models found" : format_table(["Model", "Table", "Columns", "Associations", "Validations"], st.models.map { |m| [m.name, m.table, "#{merged_col_names(st, m.table).length}", m.associations.empty? ? "-" : m.associations.join("; "), m.validations.empty? ? "-" : m.validations.join("; ")] })
+      elsif line == "tables"
+        tnames = st.backend == "sqlite" ? live_tables(st.db_path) : []
+        st.tables.each { |t| tnames << t.name unless tnames.include?(t.name) }
+        tnames.empty? ? "no tables found" : format_table(["Table", "Columns"], tnames.sort.map { |tn| cs = merged_col_names(st, tn); [tn, cs.empty? ? "-" : cs.join(", ")] })
+      elsif line == "routes" || line.start_with?("routes ")
+        raw_r = sokuryu_routes(st.root, "text")
+        fd = (line == "routes" ? "" : (line[7, line.length] || "").strip).downcase
+        rrows = (!raw_r.strip.empty? && raw_r.strip != "no routes found") ? raw_r.lines.map { |l| l.strip.split }.reject { |ps| ps.empty? }.select { |ps| fd.empty? || (ps[0] || "").downcase.include?(fd) || (ps[1] || "").downcase.include?(fd) }.map { |ps| [ps[0] || "", ps[1] || ""] } : []
+        rrows.empty? ? (fd.empty? ? "no routes found" : "no matching routes") : format_table(["Method", "Path"], rrows)
+      elsif line == "schema" || line.start_with?("schema ")
+        cmd_schema(st, line == "schema" ? "" : (line[7, line.length] || "").strip)
+      elsif line == "jobs" || line == "cache"
+        tbl = line == "jobs" ? "r2r_jobs" : "r2r_cache"
+        lbl = line == "jobs" ? "jobs" : "cache entries"
+        if st.backend != "sqlite"
+          exec_sql_cmd(st, "SELECT * FROM #{tbl} LIMIT 20")
+        elsif !live_tables(st.db_path).include?(tbl)
+          "no #{tbl} table found"
+        else
+          cols = live_table_info(st.db_path, tbl).map { |r| r[1] || "" }.reject { |s| s.empty? }
+          jres = Sqlite.query_rows(st.db_path, "SELECT * FROM \"#{tbl}\" ORDER BY rowid DESC LIMIT 20", [])
+          jres.err? ? fmt_err(jres.err, "query failed") : ((jres.ok || []).empty? ? "0 #{lbl}" : format_table(cols, jres.ok || []))
+        end
+      elsif up.start_with?("SQL ")
+        exec_sql_cmd(st, (line[4, line.length] || "").strip)
+      elsif sql_head
+        exec_sql_cmd(st, line)
+      else
+        di = line.index(".") || -1
+        lhs = di > 0 ? (line[0, di] || "").strip : ""
+        rhs = di > 0 ? (line[di + 1, line.length] || "").strip : ""
+        valid_ident?(lhs) && !rhs.empty? ? exec_model_call(st, lhs, rhs) : "unknown command '#{line}' — type 'help' for examples"
+      end
+      ConsoleReply.new(output: out, should_exit: false, session: ns)
+    end
+
+    #: (ConsoleSession, Array[String]) -> ConsoleReply
+    def cmd_reload(st, next_hist)
+      ws = scan_workspace(st.root)
+      changed = ws.file_mtimes.select { |ns| prev = st.file_mtimes.find { |os| os.path == ns.path }; prev.nil? || (prev || ConsoleFileStamp.new).mtime_ms != ns.mtime_ms }.map { |ns| ns.path }
+      st.file_mtimes.each { |os| changed << os.path if ws.file_mtimes.find { |ns| ns.path == os.path }.nil? }
+      updated = ConsoleSession.new(root: st.root, backend: st.backend, env_name: st.env_name, db_path: st.db_path, sandbox: st.sandbox, models: ws.models, tables: ws.tables, file_mtimes: ws.file_mtimes, history: next_hist)
+      raw_r = sokuryu_routes(st.root, "text")
+      rc = (raw_r.strip.empty? || raw_r.strip == "no routes found") ? 0 : raw_r.lines.reject { |l| l.strip.empty? }.length
+      ch_s = changed.sort.join(", ")
+      sum = changed.empty? ? "0 file(s) changed" : "#{changed.length} file(s) changed (#{ch_s})"
+      ConsoleReply.new(output: "Reloading... #{sum} (#{ws.models.length} model(s), #{ws.tables.length} table(s), #{rc} route(s))", should_exit: false, session: updated)
+    end
+
+    #: (ConsoleSession, String) -> String
+    def cmd_schema(st, target)
+      return "Error: usage: schema <ModelOrTable>" if target.empty?
+      low = target.downcase
+      mdl_opt = st.models.find { |x| x.name.downcase == low || x.table.downcase == low }
+      has_m = !mdl_opt.nil?
+      m = mdl_opt || ConsoleModelInfo.new
+      tname = has_m ? m.table : resolve_table_only(st, target)
+      return "Error: unknown model or table '#{target}'" if tname.empty?
+      lines = [has_m ? "Model: #{m.name} (table: #{tname})" : "Table: #{tname}"]
+      col_rows = []
+      seen = []
+      if st.backend == "sqlite" && valid_ident?(tname)
+        live_table_info(st.db_path, tname).each do |r|
+          cn = r[1] || ""
+          seen << cn
+          col_rows << [cn, r[2] || "", (r[3] || "0") == "1" ? "yes" : "no", r[4] || "", (r[5] || "0") == "1" ? "yes" : "no"]
+        end
+      end
+      tbl_opt = st.tables.find { |t| t.name.downcase == tname.downcase }
+      (!tbl_opt.nil? ? (tbl_opt || ConsoleTableInfo.new).columns : []).each do |spec|
+        sp = spec.split(":")
+        cn = sp[0] || ""
+        col_rows << [cn, sp[1] || "", "-", "", "-"] unless cn.empty? || seen.include?(cn)
+      end
+      lines << (col_rows.empty? ? "Columns: (none)" : format_table(["Column", "Type", "NotNull", "Default", "PK"], col_rows))
+      if has_m
+        a_s = m.associations.empty? ? "none" : m.associations.join(", ")
+        v_s = m.validations.empty? ? "none" : m.validations.join(", ")
+        lines << "Associations: #{a_s}\nValidations: #{v_s}"
+      end
+      lines.join("\n")
+    end
+
+    #: (ConsoleSession, String, String) -> String
+    def exec_model_call(st, target, rhs)
+      low = target.downcase
+      mdl_opt = st.models.find { |x| x.name.downcase == low || x.table.downcase == low }
+      has_m = !mdl_opt.nil?
+      m = mdl_opt || ConsoleModelInfo.new
+      label = has_m ? m.name : target
+      tname = has_m ? m.table : resolve_table_only(st, target)
+      return "Error: unknown model or table '#{target}'" if tname.empty?
+      lp = rhs.index("(")
+      return "Error: missing closing ')' in '#{target}.#{rhs}'" if !lp.nil? && !rhs.end_with?(")")
+      lpi = lp || 0
+      mname = lp.nil? ? rhs : (rhs[0, lpi] || "").strip
+      args = lp.nil? ? "" : (rhs[lpi + 1, rhs.length - lpi - 2] || "").strip
+      if mname == "columns"
+        cs = merged_col_names(st, tname)
+        return cs.empty? ? "no columns found" : cs.join(", ")
+      end
+      if mname == "associations" || mname == "validations"
+        items = has_m ? (mname == "associations" ? m.associations : m.validations) : []
+        return items.empty? ? "none" : items.join("\n")
+      end
+      return cmd_schema(st, target) if mname == "schema"
+      return "Error: model queries are currently supported on sqlite (use 'sql ...' for #{st.backend})" if st.backend != "sqlite"
+      return "Error: invalid table identifier '#{tname}'" unless valid_ident?(tname)
+      cols = live_table_info(st.db_path, tname).map { |r| r[1] || "" }.reject { |s| s.empty? }
+      return "Error: table '#{tname}' does not exist in database" if cols.empty?
+      ord_col = cols.include?("id") ? "\"id\"" : "rowid"
+      if mname == "count"
+        res = Sqlite.query_rows(st.db_path, "SELECT COUNT(*) FROM \"#{tname}\"", [])
+        return res.err? ? fmt_err(res.err, "count failed") : (((res.ok || [])[0] || [])[0] || "0")
+      elsif mname == "all" || mname == "first" || mname == "last"
+        t = args.strip
+        lim = t.empty? ? (mname == "all" ? 20 : 1) : (t.chars.all? { |c| GenHelpers.digit?(c) } ? t.to_i : -1)
+        return "Error: #{mname}(N) expects a positive integer" if lim <= 0
+        ord_dir = mname == "last" ? "DESC" : "ASC"
+        ord = mname == "all" ? "" : " ORDER BY #{ord_col} #{ord_dir}"
+        return run_table_select(st.db_path, cols, "SELECT * FROM \"#{tname}\"#{ord} LIMIT #{lim}", [], mname != "all" && lim == 1 && lp.nil?)
+      elsif mname == "find"
+        id_val = unquote_value(args.strip)
+        return "Error: usage: #{label}.find(id)" if id_val.empty?
+        return "Error: table '#{tname}' has no id column" unless cols.include?("id")
+        res = Sqlite.query_rows(st.db_path, "SELECT * FROM \"#{tname}\" WHERE \"id\" = ? LIMIT 1", [id_val])
+        return fmt_err(res.err, "find failed") if res.err?
+        rows = res.ok || []
+        return rows.empty? ? "Error: #{label} with id=#{id_val} not found" : format_table(cols, rows)
+      elsif mname == "where" || mname == "find_by"
+        sp = split_outside_quotes(args, ",")
+        return "Error: #{sp.error}" unless sp.error.empty?
+        p = parse_kv_parts(sp.parts, cols, tname)
+        return "Error: #{p.error}" unless p.error.empty?
+        cl_s = p.pairs.map { |kv| "\"#{kv.key}\" = ?" }.join(" AND ")
+        lim = mname == "find_by" ? 1 : 50
+        return run_table_select(st.db_path, cols, "SELECT * FROM \"#{tname}\" WHERE #{cl_s} LIMIT #{lim}", p.pairs.map { |kv| kv.value }, mname == "find_by")
+      elsif mname == "create" || mname == "update"
+        return model_write(st.db_path, label, tname, cols, args, mname == "update")
+      elsif mname == "destroy" || mname == "delete_all"
+        id_val = mname == "destroy" ? unquote_value(args.strip) : ""
+        return "Error: usage: #{label}.destroy(id)" if mname == "destroy" && id_val.empty?
+        return "Error: table '#{tname}' has no id column" if mname == "destroy" && !cols.include?("id")
+        res = mname == "destroy" ? Sqlite.exec(st.db_path, "DELETE FROM \"#{tname}\" WHERE \"id\" = ?", [id_val]) : Sqlite.exec(st.db_path, "DELETE FROM \"#{tname}\"", [])
+        return res.err? ? fmt_err(res.err, "delete failed") : "deleted #{res.ok || 0} row(s) from #{tname}"
+      end
+      "Error: unknown method '#{mname}' on #{label} — type 'help' for supported methods"
+    end
+
+    #: (String, Array[String], String, Array[String], bool) -> String
+    def run_table_select(db, cols, sql, params, nil_when_empty)
+      res = Sqlite.query_rows(db, sql, params)
+      return fmt_err(res.err, "query failed") if res.err?
+      rows = res.ok || []
+      rows.empty? ? (nil_when_empty ? "nil" : "(0 rows)") : format_table(cols, rows)
+    end
+
+    #: (String, String, String, Array[String], String, bool) -> String
+    def model_write(db, label, tname, cols, args, is_update)
+      sp = split_outside_quotes(args, ",")
+      return "Error: #{sp.error}" unless sp.error.empty?
+      id_val = is_update ? unquote_value((sp.parts[0] || "").strip) : ""
+      kv_parts = is_update ? sp.parts.drop(1) : sp.parts
+      return "Error: table '#{tname}' has no id column" if is_update && !cols.include?("id")
+      return "Error: usage: #{label}.update(id, col: val, ...)" if is_update && (id_val.empty? || kv_parts.empty?)
+      p = parse_kv_parts(kv_parts, cols, tname)
+      return "Error: #{p.error}" unless p.error.empty?
+      pairs = p.pairs
+      now_iso = utc_iso_from_ms(Time.now_ms())
+      (is_update ? ["updated_at"] : ["created_at", "updated_at"]).each { |ts| pairs << ConsoleKv.new(key: ts, value: now_iso) if cols.include?(ts) && pairs.find { |kv| kv.key == ts }.nil? }
+      vals = pairs.map { |kv| kv.value }
+      if is_update
+        sets_s = pairs.map { |kv| "\"#{kv.key}\" = ?" }.join(", ")
+        res = Sqlite.exec(db, "UPDATE \"#{tname}\" SET #{sets_s} WHERE \"id\" = ?", vals.concat([id_val]))
+        return fmt_err(res.err, "update failed") if res.err?
+        return (res.ok || 0) == 0 ? "Error: #{label} with id=#{id_val} not found" : run_table_select(db, cols, "SELECT * FROM \"#{tname}\" WHERE \"id\" = ? LIMIT 1", [id_val], false)
+      end
+      q_s = pairs.map { |kv| "\"#{kv.key}\"" }.join(", ")
+      m_s = pairs.map { |_kv| "?" }.join(", ")
+      res = Sqlite.exec(db, "INSERT INTO \"#{tname}\" (#{q_s}) VALUES (#{m_s})", vals)
+      res.err? ? fmt_err(res.err, "insert failed") : run_table_select(db, cols, "SELECT * FROM \"#{tname}\" ORDER BY rowid DESC LIMIT 1", [], false)
+    end
+
+    #: (ConsoleSession, String) -> String
+    def exec_sql_cmd(st, query)
+      q = query.strip
+      return "Error: empty SQL query" if q.empty?
+      if st.backend != "sqlite"
+        return "Error: #{st.backend} requires DATABASE_URL" if st.db_path.empty?
+        res = st.backend == "postgres" ? Proc.run_stdin("psql", [st.db_path, "-v", "ON_ERROR_STOP=1"], q) : Proc.run_stdin("mysql", [st.db_path], q)
+        return res.err? ? fmt_err(res.err, "sql command failed") : (res.ok || "").strip
+      end
+      u = q.upcase
+      if u.start_with?("SELECT ") || u.start_with?("WITH ") || u.start_with?("PRAGMA ") || u.start_with?("EXPLAIN ")
+        res = Sqlite.query_rows(st.db_path, q, [])
+        return fmt_err(res.err, "query failed") if res.err?
+        rows = res.ok || []
+        return rows.empty? ? "(0 rows)" : format_table((0...(rows[0] || []).length).map { |i| "c#{i + 1}" }, rows)
+      end
+      res = Sqlite.exec(st.db_path, q, [])
+      res.err? ? fmt_err(res.err, "statement failed") : "#{res.ok || 0} row(s) affected"
+    end
+
+    #: (String) -> Array[String]
+    def live_tables(db)
+      res = Sqlite.query_rows(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", [])
+      res.err? ? [] : (res.ok || []).map { |r| r[0] || "" }.reject { |s| s.empty? }
+    end
+
+    #: (String, String) -> Array[Array[String]]
+    def live_table_info(db, tname)
+      return [] unless valid_ident?(tname)
+      res = Sqlite.query_rows(db, "PRAGMA table_info(\"#{tname}\")", [])
+      res.err? ? [] : (res.ok || [])
+    end
+
+    #: (String) -> ConsoleWorkspace
+    def scan_workspace(root)
+      walk = Fs.walk_files(root, 512, 64_000_000, [".git", "target", "build", "node_modules", ".opencode", ".claude", ".codex", ".cursor"])
+      files = !walk.err? ? (walk.ok || []).select { |rel| rel.end_with?(".rbst") }.sort : []
+      models = []
+      tables = []
+      stamps = []
+      col_kinds = ["column", "string", "text", "integer", "bigint", "boolean", "datetime", "float", "references"]
+      files.each do |rel|
+        full = Path.join(root, rel)
+        stamps << ConsoleFileStamp.new(path: rel, mtime_ms: Fs.mtime_ms(full).ok || 0)
+        kind = ""
+        depth = 0
+        cur_name = ""
+        cur_table = ""
+        cur_cols = []
+        cur_assocs = []
+        cur_vals = []
+        (Fs.read(full).ok || "").lines.each do |raw|
+          s = raw.strip
+          next if s.empty? || s.start_with?("#")
+          ci = s.index(" #")
+          line = ci.nil? ? s : (s[0, ci || 0] || "").strip
+          opens = line.end_with?(" do") || line.include?(" do |") || line == "do"
+          if kind.empty?
+            mdl = line.start_with?("model ") ? first_sym(line[6, line.length] || "") : ""
+            tbl = line.start_with?("table ") ? first_sym(line[6, line.length] || "") : (line.start_with?("create_table ") ? first_sym(line[13, line.length] || "") : "")
+            next if mdl.empty? && tbl.empty?
+            cur_cols = []
+            cur_assocs = []
+            cur_vals = []
+            if !mdl.empty?
+              ti = line.index("table:")
+              ht = ti.nil? ? "" : first_sym(line[(ti || 0) + 6, line.length] || "")
+              cur_name = mdl
+              cur_table = ht.empty? ? GenHelpers.plural_of(GenHelpers.snake(mdl)) : ht
+              models << ConsoleModelInfo.new(name: cur_name, table: cur_table, associations: [], validations: []) unless opens
+              kind = opens ? "M" : ""
+            else
+              cur_name = tbl
+              tables << ConsoleTableInfo.new(name: cur_name, columns: []) unless opens
+              kind = opens ? "T" : ""
+            end
+            depth = opens ? 1 : 0
+          elsif line == "end" || line.start_with?("end ")
+            depth -= 1
+            next if depth > 0
+            models << ConsoleModelInfo.new(name: cur_name, table: cur_table, associations: cur_assocs, validations: cur_vals) if kind == "M"
+            tables << ConsoleTableInfo.new(name: cur_name, columns: cur_cols) if kind == "T"
+            kind = ""
+          else
+            depth += 1 if opens
+            if kind == "T"
+              cur_cols = cur_cols.concat(["created_at:datetime", "updated_at:datetime"]) if line == "timestamps"
+              col_kinds.each do |ck|
+                next unless line.start_with?("#{ck} ")
+                ps = (line[ck.length, line.length] || "").split(",").map { |x| x.strip.gsub(":", "").gsub("\"", "").gsub("'", "") }.reject { |x| x.empty? }
+                c0 = ps[0] || ""
+                cur_cols << (ck == "column" && ps.length >= 2 ? "#{c0}:#{ps[1] || ""}" : "#{c0}:#{ck}") unless c0.empty?
+              end
+            else
+              tn = line.start_with?("table_name ") ? first_sym(line[11, line.length] || "") : (line.start_with?("table ") ? first_sym(line[6, line.length] || "") : "")
+              cur_table = tn unless tn.empty?
+              cur_assocs << line if line.start_with?("belongs_to ") || line.start_with?("has_many ") || line.start_with?("has_one ")
+              cur_vals << line if line.start_with?("validates ")
+            end
+          end
+        end
+      end
+      ConsoleWorkspace.new(models: models, tables: tables, file_mtimes: stamps)
+    end
+
+    #: (ConsoleSession, String) -> String
+    def resolve_table_only(st, target)
+      low = target.downcase
+      hit = st.backend == "sqlite" ? live_tables(st.db_path).find { |t| t.downcase == low } : nil
+      return hit || "" unless hit.nil?
+      tbl = st.tables.find { |t| t.name.downcase == low }
+      tbl.nil? ? "" : (tbl || ConsoleTableInfo.new).name
+    end
+
+    #: (ConsoleSession, String) -> Array[String]
+    def merged_col_names(st, tname)
+      cols = st.backend == "sqlite" ? live_table_info(st.db_path, tname).map { |r| r[1] || "" }.reject { |s| s.empty? } : []
+      tbl = st.tables.find { |t| t.name.downcase == tname.downcase }
+      (!tbl.nil? ? (tbl || ConsoleTableInfo.new).columns : []).each do |spec|
+        cn = (spec.split(":")[0] || "").strip
+        cols << cn unless cn.empty? || cols.include?(cn)
+      end
+      cols
+    end
+
+    #: (String, String) -> ConsoleSplit
+    def split_outside_quotes(raw, seps)
+      parts = []
+      cur = ""
+      quote = ""
+      esc = false
+      raw.chars.each do |c|
+        if esc
+          cur += c
+          esc = false
+        elsif !quote.empty? && c == "\\"
+          cur += c
+          esc = true
+        elsif (quote.empty? && (c == "\"" || c == "'")) || (!quote.empty? && c == quote)
+          quote = quote.empty? ? c : ""
+          cur += c
+        elsif quote.empty? && seps.include?(c)
+          parts << cur.strip unless cur.strip.empty?
+          cur = ""
+        else
+          cur += c
+        end
+      end
+      return ConsoleSplit.new(parts: [], error: "unterminated string literal") unless quote.empty?
+      parts << cur.strip unless cur.strip.empty?
+      ConsoleSplit.new(parts: parts, error: "")
+    end
+
+    #: (Array[String], Array[String], String) -> ConsoleKvParse
+    def parse_kv_parts(parts, cols, tname)
+      pairs = ConsoleKvParse.new.pairs
+      parts.each do |part|
+        ci = part.index(":")
+        return ConsoleKvParse.new(pairs: [], error: "expected key: value near '#{part}'") if ci.nil?
+        k = (part[0, ci || 0] || "").strip
+        v_raw = (part[(ci || 0) + 1, part.length] || "").strip
+        return ConsoleKvParse.new(pairs: [], error: "invalid column name '#{k}'") unless valid_ident?(k)
+        return ConsoleKvParse.new(pairs: [], error: "missing value for '#{k}'") if v_raw.empty?
+        return ConsoleKvParse.new(pairs: [], error: "unknown column '#{k}' on table '#{tname}'") if !tname.empty? && !cols.include?(k)
+        pairs << ConsoleKv.new(key: k, value: unquote_value(v_raw))
+      end
+      return ConsoleKvParse.new(pairs: [], error: "expected column: value pairs") if !tname.empty? && pairs.empty?
+      ConsoleKvParse.new(pairs: pairs, error: "")
+    end
+
+    #: (String) -> String
+    def unquote_value(v)
+      return v unless v.length >= 2 && ((v.start_with?("\"") && v.end_with?("\"")) || (v.start_with?("'") && v.end_with?("'")))
+      inner = v[1, v.length - 2] || ""
+      out = ""
+      esc = false
+      inner.chars.each do |c|
+        if esc
+          out += if c == "n"
+            "\n"
+          elsif c == "t"
+            "\t"
+          elsif c == "\""
+            "\""
+          elsif c == "'"
+            "'"
+          elsif c == "\\"
+            "\\"
+          else
+            "\\#{c}"
+          end
+          esc = false
+        elsif c == "\\"
+          esc = true
+        else
+          out += c
+        end
+      end
+      out += "\\" if esc
+      out
+    end
+
+    #: (String) -> String
+    def first_sym(rest)
+      ((rest.gsub(",", " ").split)[0] || "").gsub(":", "").gsub("\"", "").gsub("'", "")
+    end
+
+    #: (String?, String) -> String
+    def fmt_err(opt, fb)
+      msg = opt || fb
+      "Error: #{msg}"
+    end
+
+    #: (String, String, i64) -> String
+    def pad_ch(s, ch, width)
+      out = "#{s}"
+      while out.length < width
+        out += ch
+      end
+      out
+    end
+
+    #: (i64) -> String
+    def pad2(n)
+      n < 10 ? "0#{n}" : "#{n}"
+    end
+  end
+end

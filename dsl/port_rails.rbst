@@ -1,0 +1,323 @@
+# Rails repo inventory: routes, schema, packs, gems, and metaprogramming flags.
+fragment dsl: :shared do
+  module PortRails
+    extend self
+
+    # Inventory a Rails checkout rooted at canon_root.
+    #: (String) -> Inventory
+    def analyze(canon_root)
+      inv = Inventory.new(substrate: "rails")
+      routes = PortShared.read_text(canon_root, "config/routes.rb")
+      inv.skipped_files += 1 if routes.skipped?
+      inv = parse_routes(inv, routes.content) if routes.ok?
+      schema = PortShared.read_text(canon_root, "db/schema.rb")
+      inv.skipped_files += 1 if schema.skipped?
+      if schema.ok?
+        schema.content.lines.each do |line|
+          table = table_name(line, "create_table")
+          if !table.nil?
+            inv.tables = PortShared.push_unique(inv.tables, table)
+          end
+        end
+      end
+      migrations = PortShared.walk_files(canon_root, "db/migrate", false, ".rb")
+      inv.migrations = migrations.files.length
+      inv.skipped_files += migrations.skipped
+      models = PortShared.walk_files(canon_root, "app/models", true, ".rb")
+      inv.skipped_files += models.skipped
+      model_files = models.files
+      inv.models = PortShared.file_stems(model_files.reject { |path| path.include?("/concerns/") })
+      controllers = PortShared.walk_files(canon_root, "app/controllers", true, ".rb")
+      inv.skipped_files += controllers.skipped
+      controller_files = controllers.files
+      inv.controllers = PortShared.file_stems(controller_files.reject { |path| path.include?("/concerns/") })
+      views = PortShared.walk_files(canon_root, "app/views", true, "")
+      inv.skipped_files += views.skipped
+      inv.views = views.files.select { |path| view_file?(path) }.length
+      jobs = PortShared.walk_files(canon_root, "app/jobs", true, ".rb")
+      inv.skipped_files += jobs.skipped
+      inv.jobs = PortShared.file_stems(jobs.files)
+      mailers = PortShared.walk_files(canon_root, "app/mailers", true, ".rb")
+      inv.skipped_files += mailers.skipped
+      inv.mailers = PortShared.file_stems(mailers.files)
+      channels = PortShared.walk_files(canon_root, "app/channels", true, ".rb")
+      inv.skipped_files += channels.skipped
+      inv.channels = PortShared.file_stems(channels.files)
+      inv.packs = pack_names(canon_root)
+      gemfile = PortShared.read_text(canon_root, "Gemfile")
+      inv.skipped_files += 1 if gemfile.skipped?
+      inv = apply_gems(inv, gemfile.content) if gemfile.ok?
+      files = model_files.concat(controller_files).concat(jobs.files).concat(mailers.files).concat(channels.files)
+      auth_concern = controller_files.include?("app/controllers/concerns/authentication.rb")
+      session_model = model_files.include?("app/models/session.rb")
+      scan_code(inv, canon_root, files, auth_concern, session_model)
+    end
+
+    # Route file inventory: inline blocks expanded, prefixes tracked per depth.
+    def parse_routes(inv, src)
+      frames = []
+      src.lines.each do |raw|
+        cleaned = strip_comment(raw).strip
+        next if cleaned.empty?
+        expand_inline(cleaned).each do |line|
+          if closes_block?(line)
+            frames.pop if !frames.empty?
+            next
+          end
+          if line.include?("constraints") || line.include?("defaults ")
+            inv.dynamic = PortShared.push_unique(inv.dynamic, "route constraints/defaults")
+          end
+          prefixes = frames.reject { |frame| frame.empty? }
+          route = route_line(line, prefixes)
+          if route.nil?
+            inv = declare(inv, line, prefixes)
+          else
+            inv.routes = PortShared.push_unique(inv.routes, route)
+          end
+          frames << (block_prefix(line) || "") if opens_block?(line)
+        end
+      end
+      inv
+    end
+
+    def strip_comment(line)
+      out = ""
+      quote = ""
+      escaped = false
+      line.chars.each do |ch|
+        if escaped
+          out += ch
+          escaped = false
+          next
+        end
+        if quote.empty?
+          if ch == "\"" || ch == "'"
+            quote = ch
+          elsif ch == "#"
+            break
+          end
+        elsif ch == "\\"
+          out += ch
+          escaped = true
+          next
+        elsif ch == quote
+          quote = ""
+        end
+        out += ch
+      end
+      out
+    end
+
+    def opens_block?(line)
+      tail = line.rstrip
+      tail == "do" || tail.end_with?(" do") || line.include?(" do |") || tail.start_with?("if ") || tail.start_with?("unless ") || tail.start_with?("case ")
+    end
+
+    def closes_block?(line)
+      line == "end" || line.start_with?("end ") || line.start_with?("end.") || line.start_with?("end,") || line.start_with?("end)")
+    end
+
+    def expand_inline(line)
+      return [line] unless line.end_with?(" end")
+      at = line.index(" do ")
+      return [line] if at.nil?
+      return [line] if at + 4 > line.length - 4
+      head = (line[0, at + 3] || "").strip
+      body = (line[at + 4, line.length - at - 8] || "").strip
+      return [line] if body.empty? || body.start_with?("|")
+      [head, body, "end"]
+    end
+
+    def path_quoted(line)
+      at = line.index("path:")
+      return nil if at.nil?
+      PortShared.first_quoted(line[at + 5, line.length] || "")
+    end
+
+    def scope_prefix(line)
+      arg = PortShared.decl_first_arg(line, "scope ")
+      return arg if !arg.nil?
+      path = path_quoted(line)
+      return nil if path.nil?
+      return nil if path.empty?
+      path
+    end
+
+    def block_prefix(line)
+      space = PortShared.decl_first_arg(line, "namespace ")
+      if !space.nil?
+        path = path_quoted(line)
+        return space if path.nil? || path.empty?
+        return path
+      end
+      return scope_prefix(line) if line.start_with?("scope ")
+      nil
+    end
+
+    def route_line(line, prefixes)
+      verb = %w[get post put patch delete].find { |name| line.start_with?("#{name} ") }
+      if !verb.nil?
+        route_path(line, "#{verb} ", verb.upcase, prefixes)
+      elsif line.start_with?("match ")
+        path = PortShared.first_quoted(line[6, line.length] || "")
+        return nil if path.nil?
+        "MATCH #{PortShared.join_prefix(prefixes, path)}"
+      elsif line.start_with?("root ") || line.start_with?("root(")
+        "GET #{PortShared.join_prefix(prefixes, "/")}"
+      else
+        nil
+      end
+    end
+
+    def route_path(line, prefix, verb, prefixes)
+      rest = (line[prefix.length, line.length] || "").lstrip
+      path = rest.start_with?(":") ? PortShared.decl_first_arg(line, prefix) : PortShared.first_quoted(rest)
+      return nil if path.nil?
+      "#{verb} #{PortShared.join_prefix(prefixes, path)}"
+    end
+
+    def declare(inv, line, prefixes)
+      resources = PortShared.decl_first_arg(line, "resources ")
+      if !resources.nil?
+        inv.resources = PortShared.push_unique(inv.resources, resources)
+        inv.routes = PortShared.push_unique(inv.routes, "RESOURCES #{PortShared.join_prefix(prefixes, resources)}")
+        return inv
+      end
+      resource = PortShared.decl_first_arg(line, "resource ")
+      if !resource.nil?
+        inv.resources = PortShared.push_unique(inv.resources, resource)
+        inv.routes = PortShared.push_unique(inv.routes, "RESOURCE #{PortShared.join_prefix(prefixes, resource)}")
+        return inv
+      end
+      devise = PortShared.decl_first_arg(line, "devise_for ")
+      if !devise.nil?
+        inv.auth = PortShared.push_unique(inv.auth, "devise")
+        inv.containers = PortShared.push_unique(inv.containers, "devise:#{devise}")
+        inv.routes = PortShared.push_unique(inv.routes, "DEVISE #{PortShared.join_prefix(prefixes, devise)}")
+        return inv
+      end
+      namespace = PortShared.decl_first_arg(line, "namespace ")
+      if !namespace.nil?
+        inv.containers = PortShared.push_unique(inv.containers, "namespace:#{namespace}")
+        return inv
+      end
+      if line.start_with?("scope ")
+        scope = scope_prefix(line)
+        if !scope.nil?
+          inv.containers = PortShared.push_unique(inv.containers, "scope:#{scope}")
+        end
+        return inv
+      end
+      if line.start_with?("mount ")
+        target = PortShared.first_quoted(line[6, line.length] || "")
+        if !target.nil?
+          inv.containers = PortShared.push_unique(inv.containers, "mount:#{target}")
+        end
+      end
+      inv
+    end
+
+    def table_name(line, keyword)
+      body = line.strip
+      return nil unless body.start_with?(keyword)
+      rest = body.delete_prefix(keyword)
+      quoted = PortShared.first_quoted(rest)
+      return quoted if !quoted.nil?
+      token = rest.sub(/\A[(: ]+/, "").sub(/[,)\s].*\z/, "")
+      token.empty? ? nil : token
+    end
+
+    def pack_names(canon_root)
+      base = Path.join(canon_root, "packs")
+      return [] if Fs.is_symlink?(base)
+      return [] unless Fs.is_dir?(base)
+      return [] unless Path.starts_with?(Fs.canonicalize(base).ok || "", canon_root)
+      (Fs.read_dir(base).ok || []).sort.select { |name| pack_dir?(base, name, canon_root) }
+    end
+
+    def pack_dir?(base, name, canon_root)
+      dir = Path.join(base, name)
+      pkg = Path.join(dir, "package.yml")
+      !Fs.is_symlink?(dir) && Fs.is_dir?(dir) && !Fs.is_symlink?(pkg) && Fs.is_file?(pkg) &&
+        Path.starts_with?(Fs.canonicalize(pkg).ok || "", canon_root)
+    end
+
+    def gem_names(src)
+      gems = []
+      src.lines.each do |raw|
+        line = strip_comment(raw).strip
+        next unless line.start_with?("gem ")
+        name = PortShared.first_quoted(line[4, line.length] || "")
+        next if name.nil?
+        next if name.empty? || gems.include?(name)
+        gems << name
+      end
+      gems
+    end
+
+    def apply_gems(inv, src)
+      gems = gem_names(src)
+      inv.database = database_for(gems)
+      inv.auth = PortShared.push_unique(inv.auth, "devise") if gems.include?("devise")
+      inv.auth = PortShared.push_unique(inv.auth, "warden") if gems.include?("warden")
+      inv.auth = PortShared.push_unique(inv.auth, "oauth") if gems.include?("doorkeeper")
+      inv.auth = PortShared.push_unique(inv.auth, "jwt") if gems.include?("jwt")
+      inv.auth = PortShared.push_unique(inv.auth, "bcrypt") if gems.include?("bcrypt")
+      inv.queue = "sidekiq" if gems.include?("sidekiq")
+      inv.queue = "solid_queue" if inv.queue.nil? && gems.include?("solid_queue")
+      inv.cache = "solid_cache" if gems.include?("solid_cache")
+      inv.cache = "redis" if inv.cache.nil? && gems.include?("redis")
+      inv.frontend = PortShared.push_unique(inv.frontend, "turbo") if gems.include?("turbo-rails")
+      inv.frontend = PortShared.push_unique(inv.frontend, "view_component") if gems.include?("view_component")
+      inv.frontend = PortShared.push_unique(inv.frontend, "stimulus") if gems.include?("stimulus-rails")
+      %w[activeadmin paper_trail ransack cancancan aasm graphql paranoia audited].each do |gem|
+        inv.dynamic = PortShared.push_unique(inv.dynamic, "#{gem} gem") if gems.include?(gem)
+      end
+      inv.dynamic = PortShared.push_unique(inv.dynamic, "apipie gem") if gems.include?("apipie-rails")
+      inv
+    end
+
+    def database_for(gems)
+      return "postgres" if gems.include?("pg")
+      return "mysql" if gems.include?("mysql2")
+      return "sqlite" if gems.include?("sqlite3")
+      nil
+    end
+
+    def view_file?(path)
+      %w[erb haml slim jbuilder rb html].any? { |ext| path.downcase.end_with?(".#{ext}") }
+    end
+
+    def scan_code(inv, canon_root, files, auth_concern, session_model)
+      secure = false
+      cookie = false
+      found = []
+      files.each do |rel|
+        read = PortShared.read_text(canon_root, rel)
+        inv.skipped_files += 1 if read.skipped?
+        next unless read.ok?
+        src = read.content
+        secure = true if src.include?("has_secure_password")
+        if rel.start_with?("app/controllers/") && (src.include?("session[:user_id]") || src.include?("cookies.signed") || src.include?("cookies.encrypted"))
+          cookie = true
+        end
+        found << "method_missing" if src.include?("method_missing")
+        found << "define_method" if src.include?("define_method")
+        found << "class_eval" if src.include?("class_eval")
+        found << "instance_eval" if src.include?("instance_eval")
+        found << "eval" if src.include?("eval(")
+        found << "lifecycle callbacks" if src.include?("before_save") || src.include?("after_commit")
+      end
+      if auth_concern || (session_model && secure)
+        inv.auth = PortShared.push_unique(inv.auth, "rails8_native_auth")
+      elsif cookie && !inv.auth.include?("devise") && !inv.auth.include?("warden")
+        inv.auth = PortShared.push_unique(inv.auth, "cookie_session")
+      end
+      found.uniq.each do |flag|
+        inv.dynamic = PortShared.push_unique(inv.dynamic, "#{flag} in app code")
+      end
+      inv.dynamic = inv.dynamic.sort.uniq
+      inv
+    end
+  end
+end

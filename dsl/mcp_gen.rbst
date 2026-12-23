@@ -1,0 +1,129 @@
+# Typed scaffolding generators for Sokuryu workspaces: models, migrations, controllers, and views.
+fragment dsl: :shared do
+  struct :McpField do
+    field :name, :string
+    field :ty, :string
+  end
+
+  struct :McpResource do
+    field :pascal, :string
+    field :snake, :string
+    field :plural, :string
+  end
+
+  module McpGen
+    extend self
+
+    #: (String) -> McpResource
+    def normalize_resource(raw)
+      s = raw.strip
+      first = s[0, 1] || ""
+      ok = !s.empty? && (GenHelpers.lower?(first) || GenHelpers.upper?(first)) && s.chars.all? { |c| GenHelpers.alnum?(c) || c == "_" }
+      raise("invalid resource name `#{s}` (expected ASCII identifier)") unless ok
+      snake = GenHelpers.snake(s)
+      McpResource.new(pascal: GenHelpers.camel(s), snake: snake, plural: GenHelpers.mcp_plural_of(snake))
+    end
+
+    #: (String) -> Array[McpField]
+    def parse_fields(raw)
+      spaced = ""
+      raw.chars.each do |c|
+        spaced = (c == "," || c == " " || c == "\n" || c == "\t" || c == "\r") ? "#{spaced} " : "#{spaced}#{c}"
+      end
+      allowed = %w[string text i64 integer bigint bool boolean f64 float decimal datetime timestamp date json uuid references]
+      fields = []
+      spaced.split(" ").reject { |t| t.empty? }.each do |tok|
+        ci = tok.index(":")
+        fname = ci.nil? ? "#{tok}" : (tok[0, ci || 0] || "")
+        fty = ci.nil? ? "string" : (tok[(ci || 0) + 1, tok.length] || "")
+        first = fname[0, 1] || ""
+        ok_name = !fname.empty? && GenHelpers.lower?(first) && fname.chars.all? { |c| GenHelpers.lower?(c) || GenHelpers.digit?(c) || c == "_" }
+        raise("invalid field name `#{fname}` (expected snake_case identifier)") unless ok_name
+        norm_ty = fty.downcase
+        raise("unsupported field type `#{fty}` on field `#{fname}`") unless allowed.include?(norm_ty)
+        fields << McpField.new(name: fname, ty: norm_ty)
+      end
+      fields
+    end
+
+    #: (String, McpResource, Array[McpField]) -> Array[String]
+    def write_model_and_migration(root, resource, fields)
+      model_rel = "models/#{resource.snake}.rbst"
+      model_path = Path.join(root, model_rel)
+      raise("refusing to overwrite existing `#{model_rel}`") if Fs.exists?(model_path)
+      Fs.mkdir_p!(Path.join(root, "models"))
+      migrations_dir = Path.join(Path.join(root, "db"), "migrations")
+      Fs.mkdir_p!(migrations_dir)
+      model_src = "# typed: true\nmodel :#{resource.pascal} do\n  table :#{resource.plural}\n"
+      mig_src = "# typed: true\ncreate_table :#{resource.plural} do\n"
+      fields.each do |f|
+        if f.ty == "references"
+          model_src = "#{model_src}  belongs_to :#{f.name}\n"
+          mig_src = "#{mig_src}  references :#{f.name}\n"
+        else
+          model_src = "#{model_src}  validates :#{f.name}, presence: true\n"
+          mig_src = "#{mig_src}  column :#{f.name}, :#{f.ty}\n"
+        end
+      end
+      GenHelpers.write_file(model_path, "#{model_src}end\n")
+      seq = (Fs.read_dir(migrations_dir).ok || []).length + 1
+      mig_rel = "db/migrations/#{GenHelpers.pad4(seq)}_create_#{resource.plural}.rbst"
+      GenHelpers.write_file(Path.join(root, mig_rel), "#{mig_src}  timestamps\nend\n")
+      [model_rel, mig_rel]
+    end
+
+    #: (String, String, String) -> String
+    def generate_model(dir, name, fields)
+      root = GenHelpers.workspace(dir)
+      resource = normalize_resource(name)
+      created = write_model_and_migration(root, resource, parse_fields(fields))
+      Json.object([
+        Json.kv("model", Json.str(resource.pascal)),
+        Json.kv("table", Json.str(resource.plural)),
+        Json.kv("files", Json.array(created.map { |f| Json.str(f) }))
+      ])
+    end
+
+    #: (String, String, String) -> String
+    def generate_scaffold(dir, name, fields)
+      root = GenHelpers.workspace(dir)
+      resource = normalize_resource(name)
+      parsed = parse_fields(fields)
+      created = write_model_and_migration(root, resource, parsed)
+      ctrl_rel = "controllers/#{resource.plural}_controller.rbst"
+      ctrl_path = Path.join(root, ctrl_rel)
+      raise("refusing to overwrite existing `#{ctrl_rel}`") if Fs.exists?(ctrl_path)
+      Fs.mkdir_p!(Path.join(root, "controllers"))
+      ctrl_src = [
+        "# typed: true",
+        "controller :#{resource.plural} do",
+        "  before_action :require_auth, only: [:create, :update, :destroy]",
+        "  action :index do",
+        "    #{resource.pascal}.all",
+        "  end",
+        "  action :show do |id|",
+        "    #{resource.pascal}.find(id)",
+        "  end",
+        "end",
+        ""
+      ].join("\n")
+      GenHelpers.write_file(ctrl_path, ctrl_src)
+      first_col = "id"
+      parsed.each do |f|
+        first_col = f.name
+        break
+      end
+      index_view = "<h1>#{resource.pascal}s</h1>\n<ul>\n  {% for item in items %}<li>{{ item.#{first_col} }}</li>{% endfor %}\n</ul>\n"
+      show_view = "<h1>#{resource.pascal}</h1>\n<p>{{ item.#{first_col} }}</p>\n"
+      GenHelpers.write_file(Path.join(Path.join(Path.join(root, "views"), resource.plural), "index.html.rbst"), index_view)
+      GenHelpers.write_file(Path.join(Path.join(Path.join(root, "views"), resource.plural), "show.html.rbst"), show_view)
+      files = created.append(ctrl_rel).append("views/#{resource.plural}/index.html.rbst").append("views/#{resource.plural}/show.html.rbst")
+      Json.object([
+        Json.kv("model", Json.str(resource.pascal)),
+        Json.kv("table", Json.str(resource.plural)),
+        Json.kv("route_hint", Json.str("resources :#{resource.plural}")),
+        Json.kv("files", Json.array(files.map { |f| Json.str(f) }))
+      ])
+    end
+  end
+end

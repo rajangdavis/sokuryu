@@ -1,0 +1,546 @@
+# Sokuryu CLI: create applications, generate Sokuryu code, inspect routes, manage the
+# database, run dev/test/bench, install agent skills, and serve the MCP surface.
+cli "sokuryu", version: "0.1.0", about: "Sokuryu: native r2r application framework and CLI" do
+  set :rust, :none
+  use_dsl "dsl/skills.rbst"
+  use_dsl "dsl/deploy_gen.rbst"
+  use_dsl "dsl/auth_gen.rbst"
+  use_dsl "dsl/realtime_gen.rbst"
+  use_dsl "dsl/gen_helpers.rbst"
+  use_dsl "dsl/scaffold.rbst"
+  use_dsl "dsl/generators.rbst"
+  use_dsl "dsl/t6_gen.rbst"
+  use_dsl "dsl/t7_gen.rbst"
+  use_dsl "dsl/t7b_otel_gen.rbst"
+  use_dsl "dsl/commands.rbst"
+  use_dsl "dsl/commands_db.rbst"
+  use_dsl "dsl/commands_build.rbst"
+  use_dsl "dsl/thrust_cmd.rbst"
+  use_dsl "dsl/commands_creds.rbst"
+  use_dsl "dsl/commands_console.rbst"
+  use_dsl "dsl/port_shared.rbst"
+  use_dsl "dsl/port_rails.rbst"
+  use_dsl "dsl/port_laravel.rbst"
+  use_dsl "dsl/port.rbst"
+  use_dsl "dsl/mcp_tools.rbst"
+  use_dsl "dsl/mcp_verify.rbst"
+  use_dsl "dsl/bindings_catalog.rbst"
+  use_dsl "dsl/bindings_cmd.rbst"
+
+  args :NewArgs do
+    arg :name, :string, help: "application name (snake_case)"
+    option :dir, :string, default: ".", help: "parent directory"
+    option :db, :string, default: "sqlite", enum: %w[sqlite mysql postgres], help: "database backend"
+    flag :icm, help: "also write an ICM workspace catalog"
+    flag :pure, help: "enforce strict zero-Rust audit mode (set :rust, :none)"
+  end
+
+  args :GenerateArgs do
+    arg :kind, :string, enum: %w[model controller scaffold migration authentication binding job cron mailer storage cache telemetry channel web_push webhook pack service interactor organizer deploy],
+        help: "what to generate"
+    arg :items, :string_list, help: "resource name and fields (name:type), backend, or deploy provider"
+    option :dir, :string, default: ".", help: "application directory"
+    option :app, :string, optional: true, help: "Fly app slug for deploy (default: inferred)"
+    option :region, :string, optional: true, help: "Fly primary region for deploy (default: iad)"
+    option :port, :i64, optional: true, help: "container port for deploy (default: 8080)"
+    option :domain, :string, optional: true, help: "custom domain for deploy (a bare FQDN)"
+    option :dns, :string, optional: true, help: "DNS provider for deploy: squarespace or generic"
+  end
+
+  args :RoutesArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :format, :string, default: "text", enum: %w[text json], help: "output format"
+  end
+
+  args :DbArgs do
+    arg :action, :string, enum: %w[create migrate rollback seed status diff prepare reset], help: "database action"
+    option :dir, :string, default: ".", help: "application directory"
+    flag :write, help: "write migration SQL file for db diff"
+    option :name, :string, default: "schema_diff", help: "migration slug for db diff --write"
+    option :from, :string, optional: true, help: "baseline schema file for db diff"
+  end
+
+  args :DirArgs do
+    option :dir, :string, default: ".", help: "application directory"
+  end
+
+  args :DbDiffArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    flag :write, help: "write migration SQL file for db diff"
+    option :name, :string, default: "schema_diff", help: "migration slug for db diff --write"
+    option :from, :string, optional: true, help: "baseline schema file for db diff"
+  end
+
+  args :CredsArgs do
+    arg :action, :string, enum: %w[init show edit], help: "credentials action"
+    option :dir, :string, default: ".", help: "application directory"
+    option :env, :string, default: "", help: "environment name (optional)"
+  end
+
+  args :CredsAliasArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :env, :string, default: "", help: "environment name (optional)"
+  end
+
+  args :ConsoleArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    flag :sandbox, short: "s", help: "run against an isolated SQLite snapshot that rolls back on exit"
+    option :env, :string, short: "E", default: "development", help: "environment name"
+    option :eval, :string, short: "e", optional: true, help: "evaluate expression(s) and exit"
+    option :db, :string, optional: true, help: "override SQLite database path"
+  end
+
+  args :CheckArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :app, :string, optional: true, help: "entry .rbst file (defaults to compose.rbst or config/application.rbst)"
+  end
+
+  args :BuildArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :app, :string, optional: true, help: "entry .rbst file (defaults to compose.rbst or config/application.rbst)"
+    option :out, :string, short: "o", optional: true, help: "output directory (defaults to <dir>/build/app)"
+    flag :emit_only, help: "emit Rust crate without running cargo build"
+    flag :release, help: "build in release mode"
+    flag :no_default_features, help: "pass --no-default-features to cargo build"
+    flag :locked, help: "pass --locked to cargo build"
+    flag :offline, help: "pass --offline to cargo"
+  end
+
+  args :ServerArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :app, :string, optional: true, help: "entry .rbst file (defaults to compose.rbst or config/application.rbst)"
+    option :out, :string, short: "o", optional: true, help: "output directory (defaults to <dir>/build/app)"
+    option :port, :i64, short: "p", default: 3000, min: 0, max: 65535, help: "listen port"
+    option :bind, :string, default: "127.0.0.1", help: "bind address"
+    flag :release, help: "build and run in release mode"
+    flag :no_default_features, help: "pass --no-default-features to cargo build"
+    flag :locked, help: "pass --locked to cargo build"
+    flag :offline, help: "pass --offline to cargo"
+  end
+
+  args :ThrustArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :upstream, :string, default: "http://127.0.0.1:3000", help: "upstream HTTP URL"
+    option :port, :i64, short: "p", default: 8080, help: "edge listen port"
+    option :bind, :string, default: "0.0.0.0", help: "bind address"
+    option :cache_mb, :i64, default: 64, help: "edge response cache size in MiB (0 = gzip only)"
+    option :out, :string, default: "", help: "output directory (defaults to <dir>/build/thrust)"
+    flag :emit_only, help: "emit thrust.rbst and Rust crate without building"
+    flag :release, help: "build in release mode"
+    flag :locked, help: "pass --locked to cargo build"
+    flag :offline, help: "pass --offline to cargo"
+  end
+
+  args :DevArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :port, :i64, default: 3000, min: 0, max: 65535, help: "development port"
+    option :bind, :string, default: "127.0.0.1", help: "bind host (default 127.0.0.1)"
+    option :app, :string, optional: true, help: "entry .rbst file (defaults to compose.rbst or config/application.rbst)"
+  end
+
+  args :TestArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    flag :tier0, help: "also evaluate laws directly in Tier-0"
+    option :app, :string, optional: true, help: "entry .rbst file (defaults to compose.rbst or config/application.rbst)"
+  end
+
+  args :BenchArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :budget_ms, :i64, default: 50, min: 1, help: "check budget in milliseconds"
+    option :app, :string, optional: true, help: "entry .rbst file (defaults to compose.rbst or config/application.rbst)"
+  end
+
+  args :SkillsArgs do
+    arg :action, :string, enum: %w[install list verify], help: "skill action"
+    option :agent, :string, default: "all", enum: %w[opencode cursor all],
+        help: "target agent: opencode (.opencode/skills or ~/.config/opencode/skills), cursor (.cursor/skills or ~/.cursor/skills), or all"
+    flag :project, help: "install into current project (.opencode/skills, .cursor/skills) [default]"
+    flag :global, help: "install into user home (~/.config/opencode/skills, ~/.cursor/skills)"
+    option :dir, :string, default: ".", help: "project directory"
+    flag :force, help: "overwrite existing skill files"
+    flag :dry_run, help: "preview target paths without creating or modifying files"
+    option :format, :string, default: "text", enum: %w[text json], help: "output format"
+    option :pack, :string, default: "core", enum: %w[core porting all], help: "skill pack"
+  end
+
+  args :PortArgs do
+    arg :action, :string, enum: %w[inspect], help: "port action"
+    arg :substrate, :string, enum: %w[rails laravel], help: "legacy framework"
+    arg :dir, :string, default: ".", help: "legacy repository directory"
+    option :format, :string, default: "text", enum: %w[text json], help: "output format"
+  end
+
+  args :McpArgs do
+    option :http, :string, default: "", help: "HTTP bind address (empty for stdio)"
+  end
+
+  args :FmtArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :file, :string, optional: true, help: "specific .rbst file or directory to format"
+    flag :check, help: "verify formatting without writing files"
+    flag :stdout, help: "print formatted output to stdout"
+  end
+
+  args :InspectArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :file, :string, optional: true, help: "target .rbst file (defaults to application entrypoint)"
+    option :at, :string, optional: true, help: "1-based source location (<line:col>)"
+    option :format, :string, default: "text", enum: %w[text json], help: "output format"
+    flag :catalog, help: "print the workspace r2r catalog"
+  end
+
+  args :ExpandArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :file, :string, optional: true, help: "target .rbst file (defaults to application entrypoint)"
+    option :at, :string, optional: true, help: "1-based source location (<line:col>)"
+    option :format, :string, default: "text", enum: %w[text json], help: "output format"
+  end
+
+  args :IntegrationsArgs do
+    option :dir, :string, default: ".", help: "application directory"
+    option :format, :string, default: "text", enum: %w[text json], help: "output format"
+    option :status, :string, default: "all", enum: %w[all verified roadmap], help: "filter by status"
+  end
+
+  args :AddArgs do
+    arg :pkg, :string, help: "integration package slug (e.g. sanitizer)"
+    option :dir, :string, default: ".", help: "application directory"
+    flag :force, help: "overwrite local edits in bindings/<pkg> files"
+    flag :no_wire, help: "write binding files without wiring config/application.rbst"
+  end
+
+  args :RemoveArgs do
+    arg :pkg, :string, help: "integration package slug to remove"
+    option :dir, :string, default: ".", help: "application directory"
+  end
+
+  command :new, args: :NewArgs, about: "Create a new Sokuryu application" do
+    run do |name, dir, db, icm, pure|
+      sokuryu_new_with_opts(name, dir, db, icm, pure)
+    end
+  end
+
+  command :integrations, aliases: %w[bindings], args: :IntegrationsArgs, about: "List verified and roadmap opt-in Rust bindings" do
+    run do |dir, format, status|
+      BindingsCmd.list(dir, format, status)
+    end
+  end
+
+  command :add, args: :AddArgs, about: "Install a verified opt-in Rust binding package" do
+    run do |pkg, dir, force, no_wire|
+      BindingsCmd.add(pkg, dir, force, no_wire)
+    end
+  end
+
+  command :remove, aliases: %w[rm], args: :RemoveArgs, about: "Remove an installed opt-in Rust binding" do
+    run do |pkg, dir|
+      BindingsCmd.remove(pkg, dir)
+    end
+  end
+
+  command :generate, args: :GenerateArgs, about: "Generate Sokuryu code" do
+    run do |kind, items, dir, app, region, port, domain, dns|
+      dispatch_generate(kind, items, dir, app, region, port, domain, dns)
+    end
+  end
+
+  command :g, args: :GenerateArgs, about: "Alias for generate" do
+    run do |kind, items, dir, app, region, port, domain, dns|
+      dispatch_generate(kind, items, dir, app, region, port, domain, dns)
+    end
+  end
+
+  command :routes, args: :RoutesArgs, about: "List application routes" do
+    run do |dir, format|
+      sokuryu_routes(dir, format)
+    end
+  end
+
+  command :db, args: :DbArgs, about: "Manage the application database" do
+    run do |action, dir, write, name, from|
+      sokuryu_db(action, dir, write, name, from || "")
+    end
+  end
+
+  command :db_create, as: "db:create", args: :DirArgs, about: "Create the application database" do
+    run do |dir|
+      sokuryu_db("create", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_migrate, as: "db:migrate", args: :DirArgs, about: "Run pending database migrations" do
+    run do |dir|
+      sokuryu_db("migrate", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_rollback, as: "db:rollback", args: :DirArgs, about: "Roll back the last migration" do
+    run do |dir|
+      sokuryu_db("rollback", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_seed, as: "db:seed", args: :DirArgs, about: "Load seed data from db/seed.sql" do
+    run do |dir|
+      sokuryu_db("seed", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_status, as: "db:status", args: :DirArgs, about: "Show database migration and table status" do
+    run do |dir|
+      sokuryu_db("status", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_prepare, as: "db:prepare", args: :DirArgs, about: "Create, migrate, and seed a fresh database" do
+    run do |dir|
+      sokuryu_db("prepare", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_reset, as: "db:reset", args: :DirArgs, about: "Drop, recreate, migrate, and seed the database" do
+    run do |dir|
+      sokuryu_db("reset", dir, false, "schema_diff", "")
+    end
+  end
+
+  command :db_diff, as: "db:diff", args: :DbDiffArgs, about: "Diff schema against the last migration snapshot" do
+    run do |dir, write, name, from|
+      sokuryu_db("diff", dir, write, name, from || "")
+    end
+  end
+
+  command :dbconsole, aliases: %w[dbc], args: :DirArgs, about: "Open an interactive database console" do
+    run do |dir|
+      sokuryu_dbconsole(dir)
+    end
+  end
+
+  command :credentials, args: :CredsArgs, about: "Manage encrypted application credentials" do
+    run do |action, dir, env|
+      CredsCmd.dispatch(action, dir, env)
+    end
+  end
+
+  command :credentials_init, as: "credentials:init", args: :CredsAliasArgs, about: "Initialize encrypted credentials and master key" do
+    run do |dir, env|
+      CredsCmd.init(dir, env)
+    end
+  end
+
+  command :credentials_show, as: "credentials:show", args: :CredsAliasArgs, about: "Decrypt and print application credentials" do
+    run do |dir, env|
+      CredsCmd.show(dir, env)
+    end
+  end
+
+  command :credentials_edit, as: "credentials:edit", args: :CredsAliasArgs, about: "Edit encrypted credentials in $VISUAL / $EDITOR" do
+    run do |dir, env|
+      CredsCmd.edit(dir, env)
+    end
+  end
+
+  command :console, aliases: %w[c], args: :ConsoleArgs, about: "Open an interactive application console (REPL)" do
+    run do |dir, sandbox, env, eval, db|
+      ConsoleCmd.run(dir, sandbox, env, eval || "", db || "")
+    end
+  end
+
+  command :check, args: :CheckArgs, about: "Type-check the application (and compose parts)" do
+    run do |dir, app|
+      sokuryu_check(dir, app || "")
+    end
+  end
+
+  command :build, args: :BuildArgs, about: "Emit and build the application with Cargo" do
+    run do |dir, app, out, emit_only, release, no_default_features, locked, offline|
+      sokuryu_build(dir, app || "", out || "", emit_only, release, no_default_features, locked, offline)
+    end
+  end
+
+  command :server, aliases: %w[s], args: :ServerArgs, about: "Build and run the application HTTP server" do
+    run do |dir, app, out, port, bind, release, no_default_features, locked, offline|
+      sokuryu_server(dir, app || "", out || "", port, bind, release, no_default_features, locked, offline)
+    end
+  end
+
+  command :thrust, args: :ThrustArgs, about: "Run a compiled :front HTTP edge proxy in front of an upstream app" do
+    run do |dir, upstream, port, bind, cache_mb, out, emit_only, release, locked, offline|
+      sokuryu_thrust(dir, upstream, port, bind, cache_mb, out, emit_only, release, locked, offline)
+    end
+  end
+
+  command :dev, args: :DevArgs, about: "Run the application in a development loop" do
+    run do |dir, port, bind, app|
+      sokuryu_dev(dir, port, bind, app || "")
+    end
+  end
+
+  command :test, args: :TestArgs, about: "Check and test the application" do
+    run do |dir, tier0, app|
+      sokuryu_test(dir, tier0, app || "")
+    end
+  end
+
+  command :bench, args: :BenchArgs, about: "Time a check against a millisecond budget" do
+    run do |dir, budget_ms, app|
+      sokuryu_bench(dir, budget_ms, app || "")
+    end
+  end
+
+  command :skills, args: :SkillsArgs, about: "Install, list, or verify the Sokuryu agent skill" do
+    run do |action, agent, project, global, dir, force, dry_run, format, pack|
+      sokuryu_skills_cli(action, agent, project, global, dir, force, dry_run, format, pack)
+    end
+  end
+
+  command :port, args: :PortArgs, about: "Inspect a legacy Rails or Laravel repo for Sokuryu porting" do
+    run do |action, substrate, dir, format|
+      if action == "inspect"
+        Port.inspect(substrate, dir, format)
+      else
+        raise("unknown port action '#{action}' (expected inspect)")
+      end
+    end
+  end
+
+  command :mcp, args: :McpArgs, about: "Serve the Sokuryu MCP surface" do
+    run do |http|
+      if http.empty?
+        "sokuryu mcp"
+      else
+        "sokuryu mcp --http #{http}"
+      end
+    end
+  end
+
+  command :version, about: "Print the Sokuryu version" do
+    run do
+      "sokuryu 0.1.0"
+    end
+  end
+
+  command :fmt, args: :FmtArgs, about: "Format Sokuryu (.rbst) source files" do
+    run do |dir, file, check, stdout|
+      sokuryu_fmt(dir, file || "", check, stdout)
+    end
+  end
+
+  command :inspect, args: :InspectArgs, about: "Inspect symbols, types, or diagnostics in Sokuryu source" do
+    run do |dir, file, at, format, catalog|
+      sokuryu_inspect(dir, file || "", at || "", format, catalog)
+    end
+  end
+
+  command :expand, args: :ExpandArgs, about: "Preview lowered Rust expansion of Sokuryu source" do
+    run do |dir, file, at, format|
+      sokuryu_expand(dir, file || "", at || "", format)
+    end
+  end
+
+  law :console_pure_helpers do
+    id_ok = ConsoleCmd.valid_ident?("Post") && ConsoleCmd.valid_ident?("created_at") && !ConsoleCmd.valid_ident?("posts; DROP TABLE") && !ConsoleCmd.valid_ident?("1bad") && !ConsoleCmd.valid_ident?("")
+    pairs = ConsoleCmd.parse_kv_pairs("title: \"Hello, world\", body: 'It works'")
+    p0 = pairs[0] || ConsoleKv.new
+    p1 = pairs[1] || ConsoleKv.new
+    kv_ok = pairs.length == 2 && p0.key == "title" && p0.value == "Hello, world" && p1.key == "body" && p1.value == "It works"
+    esc_ok = ConsoleCmd.unquote_value("\"a\\\\nb\"") == "a\\nb" && ConsoleCmd.unquote_value("\"a\\nb\"") == "a\nb"
+    tbl = ConsoleCmd.format_table(["id", "title"], [["1", "Hi"]])
+    tbl_ok = tbl.include?("id") && tbl.include?("title") && tbl.include?("Hi") && tbl.include?("-+-")
+    ts_ok = ConsoleCmd.utc_iso_from_ms(0) == "1970-01-01T00:00:00Z" && ConsoleCmd.utc_iso_from_ms(1767225600000) == "2026-01-01T00:00:00Z"
+    id_ok && kv_ok && esc_ok && tbl_ok && ts_ok
+  end
+
+  law :console_sqlite_crud_sandbox_and_reload do
+    tmp = Path.join(Env.temp_dir(), "sokuryu-console-law-#{Env.pid()}-#{Time.now_ms()}-#{Crypto.random_hex!(4)}")
+    Fs.mkdir_p!(tmp)
+    sokuryu_new("blog_law", tmp, "sqlite", false)
+    app_dir = Path.join(tmp, "blog_law")
+    sokuryu_db("prepare", app_dir, false, "schema_diff", "")
+    st = ConsoleCmd.open_session(app_dir, true, "development", "")
+    sb_path = st.db_path
+    ok = Fs.exists?(sb_path)
+
+    r = ConsoleCmd.eval_line(st, "models"); st = r.session
+    ok = ok && r.output.include?("Post") && r.output.include?("posts")
+    r = ConsoleCmd.eval_line(st, "tables"); st = r.session
+    ok = ok && r.output.include?("posts")
+    r = ConsoleCmd.eval_line(st, "routes"); st = r.session
+    ok = ok && r.output.include?("/posts")
+    r = ConsoleCmd.eval_line(st, "status"); st = r.session
+    ok = ok && r.output.include?("sandbox: true")
+    r = ConsoleCmd.eval_line(st, "jobs"); st = r.session
+    ok = ok && r.output.include?("r2r_jobs")
+    r = ConsoleCmd.eval_line(st, "cache"); st = r.session
+    ok = ok && r.output.include?("r2r_cache")
+
+    r = ConsoleCmd.eval_line(st, "Post.count"); st = r.session
+    ok = ok && r.output == "1"
+    r = ConsoleCmd.eval_line(st, "Post.first"); st = r.session
+    ok = ok && r.output.include?("Hello Sokuryu")
+    r = ConsoleCmd.eval_line(st, "Post.create(title: \"Draft\", body: \"In sandbox\")"); st = r.session
+    ok = ok && r.output.include?("Draft")
+    r = ConsoleCmd.eval_line(st, "Post.count"); st = r.session
+    ok = ok && r.output == "2"
+    r = ConsoleCmd.eval_line(st, "Post.where(title: \"Draft\")"); st = r.session
+    ok = ok && r.output.include?("In sandbox")
+    r = ConsoleCmd.eval_line(st, "Post.update(2, title: \"Edited\")"); st = r.session
+    ok = ok && r.output.include?("Edited")
+    r = ConsoleCmd.eval_line(st, "Post.find(2)"); st = r.session
+    ok = ok && r.output.include?("Edited")
+    r = ConsoleCmd.eval_line(st, "Post.destroy(2)"); st = r.session
+    ok = ok && r.output.include?("deleted 1")
+    r = ConsoleCmd.eval_line(st, "Post.count"); st = r.session
+    ok = ok && r.output == "1"
+    r = ConsoleCmd.eval_line(st, "Post.create(title: \"Uncommitted\", body: \"Should rollback\")"); st = r.session
+    ok = ok && r.output.include?("Uncommitted")
+    r = ConsoleCmd.eval_line(st, "Post.count"); st = r.session
+    ok = ok && r.output == "2"
+
+    r = ConsoleCmd.eval_line(st, "Post.where(bad_col: \"x\")"); st = r.session
+    ok = ok && r.output.start_with?("Error:")
+    r = ConsoleCmd.eval_line(st, "Post.find(999)"); st = r.session
+    ok = ok && r.output.start_with?("Error:")
+    ok = ok && !ConsoleCmd.split_outside_quotes("Post.create(title: \"unterminated)", ";\n").error.empty?
+
+    r = ConsoleCmd.eval_line(st, "SELECT COUNT(*) FROM posts"); st = r.session
+    ok = ok && r.output.include?("2")
+
+    models_dir = Path.join(Path.join(app_dir, "app"), "models")
+    Fs.mkdir_p!(models_dir)
+    Fs.write!(Path.join(models_dir, "note.rbst"), "model :Note do\nend\n")
+    r = ConsoleCmd.eval_line(st, "reload!"); st = r.session
+    ok = ok && r.output.include?("1 file(s) changed")
+
+    ConsoleCmd.close_session(st)
+    ok = ok && !Fs.exists?(sb_path)
+
+    live_after_sb = ConsoleCmd.run(app_dir, false, "development", "Post.count", "")
+    ok = ok && live_after_sb == "1"
+    live_write = ConsoleCmd.run(app_dir, false, "development", "Post.create(title: \"Live\", body: \"Saved\"); Post.count", "")
+    ok = ok && live_write.include?("Live") && live_write.include?("2")
+
+    Fs.remove_dir_all!(tmp)
+    ok
+  end
+
+  law :dx_fmt_inspect_expand_cli_and_mcp do
+    cmd_dx_law
+  end
+
+  law :build_check_server_and_compose_support do
+    cmd_build_check_law
+  end
+
+  law :bindings_ux_and_pure_mode do
+    BindingsCmd.run_laws
+  end
+
+  law :dev_env_and_r2r_bin do
+    cmd_dev_env_law
+  end
+
+  law :thrust_and_default_front do
+    thrust_run_laws
+  end
+end

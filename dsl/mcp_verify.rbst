@@ -1,0 +1,426 @@
+# Workspace type-graph extraction, static schema verification, and emit diff.
+# Declaration parsing lives in the McpTools module (mcp_tools.rbst).
+fragment dsl: :shared do
+  struct :GraphScanState do
+    field :depth, :i64
+    field :kind, :string
+    field :name, :string
+  end
+
+  struct :DiffSummary do
+    field :added, :string_list
+    field :changed, :string_list
+    field :unchanged, :i64
+    field :files, :string_list
+    field :total, :i64
+  end
+
+  module McpVerify
+    extend self
+
+    #: (String) -> String
+    def catalog(root)
+      bin = McpTools.r2r_bin
+      return "" if bin.empty?
+      cand = ["compose.rbst", "app.rbst"].map { |f| Path.join(root, f) }.find { |p| Fs.is_file?(p) }
+      return "" if cand.nil?
+      entry = cand || ""
+      Proc.run(bin, ["inspect", "--catalog", entry]).map { |o|
+        if o.ok?
+          head = o.stdout.strip
+          if head.chars.length > 2048
+            "#{head[0, 2048] || ""}..."
+          else
+            head
+          end
+        else
+          ""
+        end
+      }.ok || ""
+    end
+
+    #: (String) -> Array[String]
+    def scan_graph(path)
+      src = Fs.read(path).ok || ""
+      recs = []
+      st = GraphScanState.new
+      src.lines.each do |raw|
+        line = McpTools.strip_comment(raw).strip
+        next if line.empty?
+        ["params", "record", "type", "output", "enum", "newtype", "part", "service", "interactor", "organizer"].each do |kind|
+          nm = McpTools.decl_name(line, ["#{kind} "])
+          recs << "N\t#{kind}\t#{nm}" unless nm.empty?
+        end
+        mdl = McpTools.decl_name(line, ["model "])
+        pk = McpTools.decl_name(line, ["pack "])
+        if !mdl.empty?
+          recs << "N\tmodel\t#{mdl}"
+          st.depth = McpTools.opens_block?(line) ? 1 : 0
+          st.kind = "M"
+          st.name = mdl
+        elsif !pk.empty?
+          recs << "N\tpack\t#{pk}"
+          recs << "P\t#{pk}"
+          st.depth = McpTools.opens_block?(line) ? 1 : 0
+          st.kind = "P"
+          st.name = pk
+        else
+          from_p = McpTools.decl_name(line, ["link "])
+          to_p = from_p.empty? ? "" : McpTools.kw_symbol(line, "to:")
+          recs << "E\t#{from_p}\tlink\t#{to_p}" unless to_p.empty?
+          nd = McpTools.opens_block?(line) ? st.depth + 1 : st.depth
+          if st.kind.empty?
+            next
+          elsif line == "end" || line.start_with?("end ")
+            closed = nd - 1
+            st.depth = closed < 0 ? 0 : closed
+            if closed <= 0
+              st.kind = ""
+              st.name = ""
+            end
+          else
+            if st.kind == "M"
+              ["belongs_to", "has_many", "has_one"].each do |rel|
+                t = McpTools.decl_name(line, ["#{rel} "])
+                recs << "E\t#{st.name}\t#{rel}\t#{t}" unless t.empty?
+              end
+            elsif st.kind == "P"
+              if line.start_with?("depends_on")
+                McpTools.ident_list(line).each do |dep|
+                  recs << "E\t#{st.name}\tdepends_on\t#{dep}"
+                  recs << "PD\t#{st.name}\t#{dep}"
+                end
+              elsif line.start_with?("owns_tables")
+                McpTools.ident_list(line).each { |t2| recs << "PT\t#{st.name}\t#{t2}" }
+              elsif line.start_with?("exports")
+                McpTools.ident_list(line).each { |x| recs << "PX\t#{st.name}\t#{x}" }
+              end
+            end
+            st.depth = nd
+          end
+        end
+      end
+      recs
+    end
+
+    #: (String) -> String
+    def type_graph(dir)
+      root = GenHelpers.workspace(dir)
+      canon = Fs.canonicalize!(root)
+      files = McpTools.walk_rbst(canon)
+      recs = []
+      files.each { |rel| recs = recs.concat(scan_graph(Path.join(canon, rel))) }
+      nodes = recs.select { |r| r.start_with?("N\t") }.sort.dedup
+      edges = recs.select { |r| r.start_with?("E\t") }.sort.dedup
+      packs = recs.select { |r| r.start_with?("P\t") }.map { |r| r[2, r.length] || "" }.sort.dedup
+      n_json = nodes.map { |r|
+        f = r.split("\t")
+        "{\"kind\":#{Json.str(f[1] || "")},\"name\":#{Json.str(f[2] || "")}}"
+      }
+      e_json = edges.map { |r|
+        f = r.split("\t")
+        "{\"from\":#{Json.str(f[1] || "")},\"rel\":#{Json.str(f[2] || "")},\"to\":#{Json.str(f[3] || "")}}"
+      }
+      p_json = packs.map { |pk|
+        deps = recs.select { |r| r.start_with?("PD\t#{pk}\t") }.map { |r|
+          f = r.split("\t")
+          f[2] || ""
+        }
+        owns = recs.select { |r| r.start_with?("PT\t#{pk}\t") }.map { |r|
+          f = r.split("\t")
+          f[2] || ""
+        }
+        exps = recs.select { |r| r.start_with?("PX\t#{pk}\t") }.map { |r|
+          f = r.split("\t")
+          f[2] || ""
+        }
+        "{\"name\":#{Json.str(pk)},\"depends_on\":#{Json.array(deps.map { |d| Json.str(d) })},\"owns_tables\":#{Json.array(owns.map { |d| Json.str(d) })},\"exports\":#{Json.array(exps.map { |d| Json.str(d) })}}"
+      }
+      cat = catalog(canon)
+      cat_j = cat.empty? ? "null" : Json.str(cat)
+      "{\"dir\":#{Json.str(root)},\"nodes\":[#{n_json.join(",")}],\"edges\":[#{e_json.join(",")}],\"packs\":[#{p_json.join(",")}],\"r2r_catalog\":#{cat_j}}"
+    end
+
+    #: (String) -> i64
+    def byte_len(s)
+      Crypto.hex_encode(s).length / 2
+    end
+
+    #: (String) -> String
+    def validate_rel(file)
+      t = file.strip
+      raise("file path must be non-empty") if t.empty? || t.include?("\0")
+      bad = t.start_with?("/") || t.split("/").any? { |seg| seg == ".." }
+      raise("file `#{t}` must be a relative path inside the workspace") if bad
+      raise("file `#{t}` must end with .rbst or .rb") unless t.end_with?(".rbst") || t.end_with?(".rb")
+      t
+    end
+
+    #: () -> Array[String]
+    def skip_dirs
+      [".git", "target", "build", "node_modules", ".opencode", ".claude", ".codex", ".cursor"]
+    end
+
+    #: (String, String, Array[String]) -> Array[String]
+    def scan_file(full, rel, seen)
+      res = Fs.read(full)
+      raise("read #{rel}: #{res.err || ""}") if res.err?
+      src = res.ok || ""
+      recs = []
+      tables = []
+      lines = src.lines
+      n = lines.length
+      bal = 0
+      (0...n).each do |i|
+        line = McpTools.strip_comment(lines[i] || "").strip
+        next if line.empty?
+        t = McpTools.decl_name(line, ["create_table "])
+        dup = !t.empty? && (seen.include?("S\t#{t}") || tables.include?(t))
+        if !t.empty? && !dup
+          tables << t
+          recs << "S\t#{t}"
+        end
+        recs << "I\t#{rel}:#{i + 1}: duplicate create_table `#{t}`" if dup
+        nb = McpTools.opens_block?(line) ? bal + 1 : bal
+        nb -= 1 if line == "end" || line.start_with?("end ")
+        if nb < 0
+          recs << "I\t#{rel}:#{i + 1}: unexpected `end`"
+          bal = 0
+        else
+          bal = nb
+        end
+      end
+      recs << "I\t#{rel}: unbalanced do/end blocks (remaining depth #{bal})" if bal != 0
+      recs
+    end
+
+    #: (String) -> Array[String]
+    def r2r_check(canon)
+      bin = McpTools.r2r_bin
+      return [] if bin.empty?
+      recs = []
+      ["compose.rbst", "app.rbst", "mcp.rbst", "cli.rbst"].each do |entry|
+        cand = Path.join(canon, entry)
+        next unless Fs.is_file?(cand)
+        recs << "C\t1"
+        res = Proc.run(bin, ["check", cand]).map { |o|
+          if o.ok?
+            "R\t#{entry}: ok"
+          else
+            "I\tr2r check #{entry} failed: #{o.stderr.strip}"
+          end
+        }
+        if res.err?
+          recs << "I\tfailed to execute r2r check #{entry}: #{res.err || ""}"
+        else
+          recs << (res.ok || "")
+        end
+      end
+      recs
+    end
+
+    #: (String) -> String
+    def schema_check(dir)
+      root = GenHelpers.workspace(dir)
+      canon = Fs.canonicalize!(root)
+      files = McpTools.walk_rbst(canon)
+      scanned = []
+      files.each do |rel|
+        scanned = scanned.concat(scan_file(Path.join(canon, rel), rel, scanned))
+      end
+      all = scanned.concat(r2r_check(canon))
+      issues = all.select { |r| r.start_with?("I\t") }.map { |r| r[2, r.length] || "" }
+      reports = all.select { |r| r.start_with?("R\t") }.map { |r| r[2, r.length] || "" }
+      checked = all.any? { |r| r == "C\t1" } ? "true" : "false"
+      oks = issues.empty? ? "true" : "false"
+      "{\"ok\":#{oks},\"files_checked\":#{files.length},\"r2r_checked\":#{checked},\"r2r_results\":#{Json.array(reports.map { |x| Json.str(x) })},\"issues\":#{Json.array(issues.map { |x| Json.str(x) })}}"
+    end
+
+    #: (String, String, String) -> Array[String]
+    def summarize(tmp, canon, rel)
+      skip = skip_dirs
+      emitted_r = Fs.walk_files(tmp, 512, 64_000_000, skip)
+      return ["err", "walk emitted files: #{emitted_r.err || ""}"] if emitted_r.err?
+      emitted = emitted_r.ok || []
+      build = Path.join(canon, "build")
+      existing = Fs.is_dir?(build) ? (Fs.walk_files(build, 512, 64_000_000, skip).ok || []) : []
+      summary = DiffSummary.new
+      emitted.each do |p|
+        content = Fs.read(Path.join(tmp, p)).ok || ""
+        bytes = byte_len(content)
+        nl = content.chars.select { |c| c == "\n" }.length
+        summary.files << "{\"path\":#{Json.str(p)},\"bytes\":#{bytes},\"lines\":#{nl}}"
+        summary.total += bytes
+        if existing.include?(p)
+          if (Fs.read(Path.join(build, p)).ok || "") == content
+            summary.unchanged += 1
+          else
+            summary.changed << p
+          end
+        else
+          summary.added << p
+        end
+      end
+      removed = existing.reject { |p| emitted.include?(p) }
+      ["{\"file\":#{Json.str(rel)},\"emitted_count\":#{emitted.length},\"added\":#{Json.array(summary.added.map { |x| Json.str(x) })},\"changed\":#{Json.array(summary.changed.map { |x| Json.str(x) })},\"removed\":#{Json.array(removed.map { |x| Json.str(x) })},\"unchanged\":#{summary.unchanged},\"files\":[#{summary.files.join(",")}],\"total_bytes\":#{summary.total}}"]
+    end
+
+    #: (String, String, String, String, String) -> Array[String]
+    def emit_into(bin, target, tmp, canon, rel)
+      res = Proc.run(bin, ["build", "--emit-only", target, "--out", "#{tmp}"]).map { |o|
+        if o.ok?
+          summarize(tmp, canon, rel)
+        else
+          ["err", "r2r build --emit-only failed: #{o.stderr.strip}"]
+        end
+      }
+      if res.err?
+        ["err", "failed to invoke `#{bin}`: #{res.err || ""}"]
+      else
+        res.ok || ["err", "r2r build --emit-only failed"]
+      end
+    end
+
+    #: (String, String) -> String
+    def emit_diff(dir, file)
+      root = GenHelpers.workspace(dir)
+      canon = Fs.canonicalize!(root)
+      rel = validate_rel(file)
+      target = Path.join(canon, rel)
+      raise("entrypoint `#{rel}` does not exist under `#{root}`") unless Fs.is_file?(target)
+      bin = McpTools.r2r_bin
+      raise("r2r binary not found in PATH (set SOKURYU_R2R_BIN or install r2r)") if bin.empty?
+      tmp = Path.join(Env.temp_dir, "sokuryu_emit_diff_#{Env.pid}_#{Time.now_ms}")
+      Fs.remove_dir_all!(tmp) if Fs.exists?(tmp)
+      Fs.mkdir_p!(tmp)
+      out = emit_into(bin, target, tmp, canon, rel)
+      _cleaned = Fs.exists?(tmp) ? Fs.remove_dir_all(tmp).ok? : true
+      raise(out[1] || "") if (out[0] || "") == "err"
+      out[0] || ""
+    end
+
+    #: (String) -> bool
+    def valid_rel?(file)
+      t = file.strip
+      return false if t.empty? || t.include?("\0")
+      return false if t.start_with?("/") || t.split("/").any? { |seg| seg == ".." }
+      t.end_with?(".rbst") || t.end_with?(".rb")
+    end
+
+    #: (String) -> bool
+    def valid_at?(at)
+      s = at.strip
+      return false if s.empty?
+      parts = s.split(":")
+      return false unless parts.length == 2
+      line_s = parts[0] || ""
+      col_s = parts[1] || ""
+      !line_s.empty? && !col_s.empty? &&
+        line_s.chars.all? { |c| GenHelpers.digit?(c) } &&
+        col_s.chars.all? { |c| GenHelpers.digit?(c) }
+    end
+
+    #: (String) -> bool
+    def valid_format?(format)
+      fmt = format.strip
+      fmt.empty? || fmt == "json" || fmt == "text"
+    end
+
+    #: (String) -> String
+    def normalize_format(format)
+      fmt = format.strip
+      return "json" if fmt.empty?
+      raise("invalid format `#{fmt}` (expected json or text)") unless fmt == "json" || fmt == "text"
+      fmt
+    end
+
+    #: () -> String
+    def require_r2r_bin
+      bin = McpTools.r2r_bin
+      raise("r2r binary not found in PATH (set SOKURYU_R2R_BIN, R2R_BIN, or install r2r)") if bin.empty?
+      bin
+    end
+
+    #: (String, String, bool) -> String
+    def resolve_target(dir, file, allow_default)
+      root = GenHelpers.workspace(dir)
+      canon = Fs.canonicalize!(root)
+      trimmed = file.strip
+      rel = if trimmed.empty?
+        raise("file path must be non-empty") unless allow_default
+        cand = ["config/application.rbst", "compose.rbst", "app.rbst", "application.rbst"].find { |p|
+          Fs.is_file?(Path.join(canon, p))
+        }
+        raise("no config/application.rbst or app.rbst under `#{root}`") if cand.nil?
+        cand || ""
+      else
+        validate_rel(trimmed)
+      end
+      joined = Path.contained_join!(canon, rel)
+      raise("file `#{rel}` does not exist under `#{root}`") unless Fs.is_file?(joined)
+      target_canon = Fs.canonicalize!(joined)
+      inside = target_canon == canon || canon == "/" || target_canon.start_with?("#{canon}/")
+      raise("file `#{rel}` escapes workspace `#{root}`") unless inside
+      target_canon
+    end
+
+    #: (String, Array[String]) -> Array[String]
+    def run_r2r(bin, args)
+      res = Proc.run(bin, args).map { |o|
+        if o.ok?
+          ["ok", o.stdout]
+        else
+          msg = o.stderr.strip
+          msg = o.stdout.strip if msg.empty?
+          ["err", "r2r #{args[0] || ""} failed: #{msg}"]
+        end
+      }
+      if res.err?
+        ["err", "failed to invoke `#{bin}`: #{res.err || ""}"]
+      else
+        res.ok || ["err", "r2r #{args[0] || ""} failed"]
+      end
+    end
+
+    #: (String, String, String, String) -> String
+    def inspect_at(dir, file, at, format)
+      at_s = at.strip
+      raise("at location `<line:col>` must be non-empty") if at_s.empty?
+      raise("invalid at location `#{at_s}` (expected <line:col>)") unless valid_at?(at_s)
+      fmt = normalize_format(format)
+      target = resolve_target(dir, file, true)
+      bin = require_r2r_bin
+      out = run_r2r(bin, ["inspect", target, "--at", at_s, "--format", fmt])
+      raise(out[1] || "") if (out[0] || "") == "err"
+      out[1] || ""
+    end
+
+    #: (String, String, String, String) -> String
+    def expand_block(dir, file, at, format)
+      at_s = at.strip
+      raise("invalid at location `#{at_s}` (expected <line:col>)") if !at_s.empty? && !valid_at?(at_s)
+      fmt = normalize_format(format)
+      target = resolve_target(dir, file, true)
+      bin = require_r2r_bin
+      args = ["expand", target, "--format", fmt]
+      if !at_s.empty?
+        args << "--at"
+        args << at_s
+      end
+      out = run_r2r(bin, args)
+      raise(out[1] || "") if (out[0] || "") == "err"
+      out[1] || ""
+    end
+
+    #: (String, String, bool) -> String
+    def format_rbst(dir, file, check)
+      target = resolve_target(dir, file, false)
+      bin = require_r2r_bin
+      flag = check ? "--check" : "--stdout"
+      out = run_r2r(bin, ["fmt", target, flag])
+      raise(out[1] || "") if (out[0] || "") == "err"
+      stdout = out[1] || ""
+      (check && stdout.strip.empty?) ? "ok" : stdout
+    end
+  end
+end

@@ -1,0 +1,29 @@
+# Sokuryu: one binary holding the CLI, the authenticated MCP server, and the shared
+# auth kernel. Both consumers reach the kernel in-process (K14 direct).
+compose :sokuryu do
+  set :rust, :none
+  part :auth, "core.rbst", dsl: :zero_core
+  part :cli, dsl: :cli
+  part :mcp_server, "mcp.rbst", dsl: :mcp
+
+  output :binary do
+    entry :cli
+    serve :mcp_server, as: :mcp
+
+    connect :cli, to: :auth, over: :direct do
+      operation :scope_contains, gives: :bool, effects: [:pure]
+      operation :scope_union, gives: :i64, effects: [:pure]
+      operation :epoch_accepts, gives: :bool, effects: [:pure]
+      operation :token_fresh, gives: :bool, effects: [:pure]
+      operation :rate_limit_ok, gives: :bool, effects: [:pure]
+    end
+
+    connect :mcp_server, to: :auth, over: :direct do
+      operation :scope_contains, gives: :bool, effects: [:pure]
+      operation :scope_union, gives: :i64, effects: [:pure]
+      operation :epoch_accepts, gives: :bool, effects: [:pure]
+      operation :token_fresh, gives: :bool, effects: [:pure]
+      operation :rate_limit_ok, gives: :bool, effects: [:pure]
+    end
+  end
+end

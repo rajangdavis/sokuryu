@@ -1,0 +1,15 @@
+module WebhookHmac
+  crate "hmac", "0.12"
+  crate "sha2", "0.10"
+  crate "subtle", "2.6"
+  crate "hex", "0.4"
+  rust_file "webhook_hmac_rt.rs", as: :webhook_hmac_rt
+
+  sig { params(secret: String, payload: Bytes).returns(String) }
+  rust "webhook_hmac_rt::sign_hex(secret, payload)"
+  def self.sign_hex(secret, payload); end
+
+  sig { params(secret: String, payload: Bytes, sig_hex: String).returns(T::Boolean) }
+  rust "webhook_hmac_rt::verify(secret, payload, sig_hex)"
+  def self.verify(secret, payload, sig_hex); end
+end

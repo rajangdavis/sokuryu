@@ -1,0 +1,14 @@
+module Onebox
+  crate "scraper", "0.20", features: ["deterministic"]
+  crate "ipnet", "2.12"
+  rust_file "onebox_rt.rs", as: :onebox_rt
+
+  record :LinkCard do
+    field :title, String
+    field :image_url, T.nilable(String)
+  end
+
+  sig { params(host: String, html: String).returns(T::Result[LinkCard]) }
+  rust "onebox_rt::extract(host, html)"
+  def self.extract(host, html); end
+end

@@ -1,0 +1,494 @@
+fragment dsl: :shared do
+  # Fly.io deployment surface: validate operator options, then rewrite
+  # fly.toml, Dockerfile, .dockerignore, the runbook, and optional DNS records.
+  struct :DeployArg do
+    field :key, :string
+    field :val, :string
+  end
+
+  struct :DeployOpts do
+    field :app, :"string?"
+    field :region, :"string?"
+    field :port, :"string?"
+    field :domain, :"string?"
+    field :dns, :"string?"
+
+    #: () -> String
+    def domain_name
+      domain || ""
+    end
+
+    #: () -> String
+    def dns_option
+      dns || ""
+    end
+
+    # Squarespace unless the operator asked for bare generic records.
+    #: () -> String
+    def dns_provider
+      return "" if domain_name.empty?
+      dns_option.empty? ? "generic" : dns_option
+    end
+  end
+
+  module DeployGen
+    extend self
+
+    # sokuryu generate deploy <provider> from the CLI: flags arrive as separate args.
+    #: (Array[String], String, String, String, String, String, String) -> String
+    def cli(items, dir, app, region, port, domain, dns)
+      raise("#{dir} is not an application directory") unless Fs.is_dir?(dir)
+      check_no_newline("app", app)
+      check_no_newline("region", region)
+      check_no_newline("port", port)
+      check_no_newline("domain", domain)
+      check_no_newline("dns", dns)
+      provider = items.first || ""
+      options = items.drop(1)
+      options << "app=#{app}" unless app.empty?
+      options << "region=#{region}" unless region.empty?
+      options << "port=#{port}" unless port.empty?
+      options << "domain=#{domain}" unless domain.empty?
+      options << "dns=#{dns}" unless dns.empty?
+      generate(dir, provider, options)
+    end
+
+    # deploy MCP tool: options arrive as one comma- or space-separated string.
+    #: (String, String, String) -> String
+    def mcp(dir, provider, options)
+      root = GenHelpers.workspace(dir)
+      generate(root, provider, options.gsub(",", " ").split)
+    end
+
+    # Validate every option, then rewrite the deployment surface for the provider.
+    #: (String, String, Array[String]) -> String
+    def generate(root, provider, items)
+      prov = provider.strip.downcase
+      raise("deploy provider is required (expected: fly or kamal)") if prov.empty?
+      raise("unknown deploy provider '#{prov}' (expected: fly or kamal)") if prov != "fly" && prov != "kamal"
+      opts = resolve(tokenize(items))
+      app = opts.app || infer_app(root)
+      region = opts.region || "iad"
+      port = (opts.port || "8080").to_i
+      if opts.domain_name.empty? && !opts.dns_option.empty?
+        raise("deploy option 'dns' requires 'domain'")
+      end
+      dns = opts.dns_provider
+      domain = opts.domain_name
+      backend = GenHelpers.detect_backend(root)
+      ignore_body = "target/\n**/target/\nbuild/\n.git/\n*.sqlite3*\nconfig/master.key\n.env*\nnode_modules/\n"
+      if prov == "kamal"
+        write_file(root, "config/deploy.yml", kamal_yml(app, port, domain, backend))
+        write_file(root, "Dockerfile", dockerfile(app, port))
+        write_file(root, ".dockerignore", ignore_body)
+        write_file(root, "config/deploy/kamal.md", kamal_runbook(app, port, domain, backend))
+        written = ["config/deploy.yml", "Dockerfile", ".dockerignore", "config/deploy/kamal.md"]
+        listing = written.map { |rel| "  #{rel}" }.join("\n")
+        return "generated kamal deployment for '#{app}' (#{backend})\n#{listing}\nnext: fill <SERVER_IP> and <REGISTRY_USER> in config/deploy.yml, then read config/deploy/kamal.md"
+      end
+      write_file(root, "fly.toml", fly_toml(app, region, port, backend))
+      write_file(root, "Dockerfile", dockerfile(app, port))
+      write_file(root, ".dockerignore", ignore_body)
+      write_file(root, "config/deploy/fly.md", runbook(app, region, domain, dns, backend))
+      written = ["fly.toml", "Dockerfile", ".dockerignore", "config/deploy/fly.md"]
+      if dns == "squarespace"
+        write_file(root, "config/deploy/squarespace_dns.json", squarespace_dns_json(domain))
+        written << "config/deploy/squarespace_dns.json"
+      end
+      listing = written.map { |rel| "  #{rel}" }.join("\n")
+      "generated fly deployment for '#{app}' (#{backend}, #{region})\n#{listing}\nnext: fly launch --no-deploy, then read config/deploy/fly.md"
+    end
+
+    # Split raw CLI words into key/value pairs, raising on malformed input.
+    #: (Array[String]) -> Array[DeployArg]
+    def tokenize(items)
+      args = []
+      pending = ""
+      has_pending = false
+      items.each do |item|
+        raw = item.strip
+        if has_pending
+          if raw.empty? || raw.start_with?("--")
+            raise("deploy option '--#{pending}' requires a value")
+          end
+          args << DeployArg.new(key: pending, val: raw)
+          has_pending = false
+          next
+        end
+        next if raw.empty?
+        if !raw.start_with?("--")
+          eq = raw.index("=")
+          if eq.nil?
+            raise("unexpected deploy argument '#{raw}' (expected --app=<slug>, --region=<region>, --port=<port>, --domain=<host>, --dns=squarespace|generic)")
+          end
+          args << DeployArg.new(key: raw[0, eq] || "", val: (raw[eq + 1, raw.length] || "").strip)
+          next
+        end
+        rest = raw[2, raw.length] || ""
+        eq = rest.index("=")
+        if eq.nil?
+          pending = rest
+          has_pending = true
+          next
+        end
+        args << DeployArg.new(key: rest[0, eq] || "", val: (rest[eq + 1, rest.length] || "").strip)
+      end
+      raise("deploy option '--#{pending}' requires a value") if has_pending
+      args
+    end
+
+    # Validate each option in order, rejecting unknown keys, duplicates, and bad values.
+    #: (Array[DeployArg]) -> DeployOpts
+    def resolve(args)
+      opts = DeployOpts.new
+      seen = []
+      args.each do |arg|
+        k = check_key(arg.key)
+        raise("deploy option '#{k}' given more than once") if seen.include?(k)
+        seen << k
+        case k
+        when "app" then opts.app = validate_app(arg.val)
+        when "region" then opts.region = validate_region(arg.val)
+        when "port" then opts.port = "#{validate_port(arg.val)}"
+        when "domain" then opts.domain = validate_domain(arg.val)
+        when "dns" then opts.dns = validate_dns(arg.val)
+        end
+      end
+      opts
+    end
+
+    # Canonical option name for one raw key, rejecting unknown keys.
+    #: (String) -> String
+    def check_key(raw)
+      t = raw.strip
+      k = t.start_with?("--") ? (t[2, t.length] || "") : t
+      case k
+      when "app", "region", "port", "domain", "dns" then k
+      when "" then raise("deploy option requires a key")
+      else raise("unknown deploy option '#{k}' (expected: app, region, port, domain, dns)")
+      end
+    end
+
+    # Fly app name: lowercase letter first, then lowercase letters, digits, inner hyphens.
+    #: (String) -> String
+    def validate_app(raw)
+      app = raw.strip
+      raise("deploy option 'app' must not be empty") if app.empty?
+      raise("fly app name '#{app}' must be at most 63 characters") if app.length > 63
+      unless GenHelpers.lower?(app[0] || "")
+        raise("fly app name '#{app}' must start with a lowercase letter")
+      end
+      ok_chars = app.chars.all? { |c| GenHelpers.lower_alnum?(c) || c == "-" }
+      if !ok_chars || app.end_with?("-")
+        raise("fly app name '#{app}' may contain only lowercase letters, digits, and inner hyphens")
+      end
+      app
+    end
+
+    # Fly region: exactly three lowercase letters.
+    #: (String) -> String
+    def validate_region(raw)
+      region = raw.strip
+      unless region.length == 3 && region.chars.all? { |c| GenHelpers.lower?(c) }
+        raise("fly region '#{region}' must be exactly three lowercase letters (for example iad)")
+      end
+      region
+    end
+
+    # Port: an integer from 1 to 65535.
+    #: (String) -> i64
+    def validate_port(raw)
+      port = raw.strip
+      all_digits = !port.empty? && port.chars.all? { |c| GenHelpers.digit?(c) }
+      if !all_digits || port.length > 5
+        raise("port '#{port}' must be an integer between 1 and 65535")
+      end
+      value = port.to_i
+      if value >= 1 && value <= 65535
+        value
+      else
+        raise("port '#{port}' must be an integer between 1 and 65535")
+      end
+    end
+
+    # Bare lowercase hostname with at least two labels and a non-numeric TLD.
+    #: (String) -> String
+    def validate_domain(raw)
+      domain = raw.strip
+      raise("deploy option 'domain' must not be empty") if domain.empty?
+      raise("domain '#{domain}' must be at most 253 characters") if domain.length > 253
+      ok_chars = domain.chars.all? { |c| GenHelpers.lower_alnum?(c) || c == "." || c == "-" }
+      unless ok_chars
+        raise("invalid domain '#{domain}' (use a bare lowercase hostname such as app.example.com; no scheme, spaces, or path)")
+      end
+      if domain.start_with?(".") || domain.end_with?(".") || domain.include?("..") || !domain.include?(".")
+        raise("invalid domain '#{domain}' (must be a fully qualified hostname such as app.example.com)")
+      end
+      labels = domain.split(".")
+      bad_label = labels.any? { |l| l.empty? || l.length > 63 || l.start_with?("-") || l.end_with?("-") }
+      if bad_label
+        raise("invalid domain '#{domain}' (each label must be 1-63 letters, digits, or hyphens)")
+      end
+      tld = labels.last || ""
+      if !tld.empty? && tld.chars.all? { |c| GenHelpers.digit?(c) }
+        raise("invalid domain '#{domain}' (top-level domain must not be all numeric)")
+      end
+      domain
+    end
+
+    # DNS provider: squarespace or generic.
+    #: (String) -> String
+    def validate_dns(raw)
+      dns = raw.strip.downcase
+      if dns == "squarespace" || dns == "generic"
+        dns
+      else
+        raise("unknown DNS provider '#{raw.strip}' (expected: squarespace, generic)")
+      end
+    end
+
+    # Reject values that would smuggle a newline into a generated file.
+    #: (String, String) -> bool
+    def check_no_newline(key, value)
+      raise("deploy option '#{key}' must not contain newlines") if value.include?("\n") || value.include?("\r")
+      true
+    end
+
+    # Collapse an arbitrary name into a Fly-safe app slug.
+    #: (String) -> String
+    def sanitize_app(raw)
+      collapsed = ""
+      raw.downcase.chars.each do |c|
+        if GenHelpers.alnum?(c)
+          collapsed = "#{collapsed}#{c}"
+        elsif !collapsed.end_with?("-")
+          collapsed = "#{collapsed}-"
+        end
+      end
+      trimmed = GenHelpers.trim_char(collapsed, "-")
+      base = trimmed.empty? ? "sokuryu-app" : trimmed
+      prefixed = GenHelpers.digit?(base[0] || "") ? "app-#{base}" : base
+      capped = prefixed[0, 63] || prefixed
+      trim_end_char(capped, "-")
+    end
+
+    # Drop trailing copies of the character.
+    #: (String, String) -> String
+    def trim_end_char(s, ch)
+      chars = s.chars
+      last = -1
+      (0...chars.length).each do |i|
+        last = i if (chars[i] || "") != ch
+      end
+      last < 0 ? "" : (s[0, last + 1] || "")
+    end
+
+    # The application name declared in config/application.rbst or application.rbst.
+    #: (String) -> String?
+    def app_name_from_file(root)
+      %w[config/application.rbst application.rbst].each do |rel|
+        text = Fs.read(Path.join(root, rel)).ok || ""
+        name = application_name(text)
+        return name unless name.empty?
+      end
+      nil
+    end
+
+    # First quoted value of an application declaration line.
+    #: (String) -> String
+    def application_name(text)
+      text.lines.each do |line|
+        trimmed = line.lstrip
+        next unless trimmed.start_with?("application ")
+        after = (trimmed[12, trimmed.length] || "").lstrip
+        next unless after.start_with?("\"")
+        rest = after[1, after.length] || ""
+        quote = rest.index("\"")
+        name = ""
+        name = (rest[0, quote] || "").strip unless quote.nil?
+        return name unless name.empty?
+      end
+      ""
+    end
+
+    # App slug from the manifest, else from the directory name.
+    #: (String) -> String
+    def infer_app(root)
+      raw = app_name_from_file(root) || Path.file_name(root) || "sokuryu-app"
+      sanitize_app(raw)
+    end
+
+    # Fly volume name: short, alphanumeric with underscores, suffixed with _data.
+    #: (String) -> String
+    def volume_name(app)
+      base = app.chars.map { |c| GenHelpers.alnum?(c) ? c : "_" }.join("")
+      with_suffix = "#{base}_data"
+      capped = trim_end_char(with_suffix[0, 30] || with_suffix, "_")
+      return capped unless GenHelpers.digit?(capped[0] || "")
+      prefixed = "v_#{capped}"
+      trim_end_char(prefixed[0, 30] || prefixed, "_")
+    end
+
+    # Write one generated file under the application root.
+    #: (String, String, String) -> String
+    def write_file(root, rel, body)
+      path = Path.contained_join!(root, rel)
+      parent = Path.parent(path)
+      Fs.mkdir_p!(parent || root) if parent.present?
+      Fs.write!(path, body)
+      ""
+    end
+
+    #: (String, String, i64, String) -> String
+    def fly_toml(app, region, port, backend)
+      sqlite = backend == "sqlite"
+      db_line = sqlite ? "  DATABASE_PATH = \"/data/#{app}.sqlite3\"\n" : ""
+      min_machines = sqlite ? "1" : "0"
+      mounts = sqlite ? "\n[mounts]\n  source = \"#{volume_name(app)}\"\n  destination = \"/data\"\n" : ""
+      "app = \"#{app}\"\nprimary_region = \"#{region}\"\n\n[build]\n  dockerfile = \"Dockerfile\"\n\n[env]\n  SOKURYU_ENV = \"production\"\n  BIND = \"0.0.0.0\"\n  PORT = \"#{port}\"\n#{db_line}\n[http_service]\n  internal_port = #{port}\n  force_https = true\n  auto_stop_machines = \"stop\"\n  auto_start_machines = true\n  min_machines_running = #{min_machines}\n\n  [[http_service.checks]]\n    grace_period = \"10s\"\n    interval = \"30s\"\n    method = \"GET\"\n    timeout = \"5s\"\n    path = \"/up\"\n#{mounts}\n[[vm]]\n  memory = \"256mb\"\n  cpu_kind = \"shared\"\n  cpus = 1\n"
+    end
+
+    #: (String, i64) -> String
+    def dockerfile(app, port)
+      lines = [
+        "# syntax = docker/dockerfile:1",
+        "# Production image for this Sokuryu application on Fly.io.",
+        "# `make build OUT=dist/app` emits the composed Rust crate at dist/app; this",
+        "# file compiles that crate in a builder stage and ships only the binary.",
+        "",
+        "FROM rust:1.85-slim-bookworm AS builder",
+        "WORKDIR /src",
+        "COPY dist/app/ /src/",
+        "RUN cargo build --release --locked",
+        "RUN set -eux; \\",
+        "    bin=\"$(sed -n 's/^name = \"\\(.*\\)\"/\\1/p' Cargo.toml | head -n1)\"; \\",
+        "    install -Dm755 \"/src/target/release/$bin\" \"/out/#{app}\"",
+        "",
+        "FROM debian:bookworm-slim AS runtime",
+        "RUN apt-get update \\",
+        " && apt-get install --no-install-recommends -y ca-certificates curl \\",
+        " && rm -rf /var/lib/apt/lists/*",
+        "RUN useradd --system --uid 10001 --create-home --home-dir /home/sokuryu --shell /usr/sbin/nologin sokuryu \\",
+        " && install -d -o sokuryu -g sokuryu /data",
+        "COPY --from=builder /out/#{app} /usr/local/bin/#{app}",
+        "ENV SOKURYU_ENV=production \\",
+        "    BIND=0.0.0.0 \\",
+        "    PORT=#{port}",
+        "WORKDIR /home/sokuryu",
+        "USER sokuryu",
+        "EXPOSE #{port}",
+        "HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \\",
+        "  CMD curl -fsS \"http://127.0.0.1:#{port}/up\" || exit 1",
+        "ENTRYPOINT [\"/usr/local/bin/#{app}\"]",
+      ]
+      "#{lines.join("\n")}\n"
+    end
+
+    #: (String, String, String, String, String) -> String
+    def runbook(app, region, domain, dns, backend)
+      sqlite = backend == "sqlite"
+      step3 = if sqlite
+        "## 3. Create the persistent volume\n\n```sh\nfly volumes create #{volume_name(app)} --region #{region} --size 1\n```\n\nThe volume is mounted at `/data`; `DATABASE_PATH` points at `/data/#{app}.sqlite3`.\nRun a single machine while the SQLite file lives on one volume (`min_machines_running = 1`).\n\n"
+      else
+        scheme = backend == "mysql" ? "mysql" : "postgres"
+        db_port = backend == "mysql" ? "3306" : "5432"
+        "## 3. Point the app at #{backend}\n\n`fly.toml` mounts no volume: #{backend} lives outside the machine.\n\n```sh\nfly secrets set DATABASE_URL=\"#{scheme}://USER:PASSWORD@HOST:#{db_port}/DB\"\n```\n\nReplace the placeholders with your managed database URL; never commit it.\n\n"
+      end
+      step6 = if !domain.empty?
+        dns_sec = if dns == "squarespace"
+          "### Squarespace Domains\n\n`config/deploy/squarespace_dns.json` lists the exact records. Fill the\n`<FLY_IPV4>`, `<FLY_IPV6>`, and `<FLY_ACME_TARGET>` placeholders from the\ncommands above, then in Squarespace Domains open **DNS Settings -> Custom\nRecords** and add each record. If you drive Squarespace through an MCP-capable\ntool, apply the same records from the JSON file; it contains no credentials.\n\n"
+        else
+          "### DNS at your provider\n\nAdd the records below at your DNS host, then wait for the certificate to issue.\n\n"
+        end
+        "## 6. Attach the custom domain\n\n```sh\nfly certs create #{domain}\nfly ips list\nfly certs show #{domain}\n```\n\n`fly ips list` prints the dedicated IPv4 and IPv6 addresses; `fly certs show`\nprints the ACME validation target for `_acme-challenge.#{domain}`.\n\n#{dns_sec}| Type | Name | Value |\n| --- | --- | --- |\n| A | @ | <FLY_IPV4> |\n| AAAA | @ | <FLY_IPV6> |\n| CNAME | _acme-challenge | <FLY_ACME_TARGET> |\n\nWait for `fly certs show #{domain}` to report `Issued`, then run `fly deploy` again\nif the certificate was attached after the first deploy.\n\n"
+      else
+        "## 6. Custom domain (optional)\n\nRe-run with `--domain app.example.com --dns squarespace` (or `--dns generic`) to\nadd the certificate and DNS records sections here.\n\n"
+      end
+      "# Deploy `#{app}` to Fly.io (#{backend})\n\nGenerated by `sokuryu generate deploy fly`. Every run rewrites this surface\nidempotently; the files are safe to commit.\n\n## 0. Prerequisites\n\n- `flyctl` installed and authenticated (`fly auth login`).\n- The emitted Rust crate built into `dist/app` (next step).\n\n## 1. Emit the production crate\n\n```sh\nmake build OUT=dist/app\n```\n\n`dist/app` is the composed Rust crate; the `Dockerfile` compiles it in a builder\nstage and copies only the binary into the runtime image.\n\n## 2. Create the app without deploying\n\n```sh\nfly launch --no-deploy\n```\n\nReview the generated `fly.toml`; the app name is `#{app}` and the primary region is `#{region}`.\n\n#{step3}## 4. Set runtime secrets\n\n```sh\nfly secrets set SECRET_KEY_BASE=\"$(openssl rand -hex 32)\"\n```\n\nAdd any other credentials with `fly secrets set KEY=value`; none are written here.\n\n## 5. Deploy\n\n```sh\nfly deploy\n```\n\nThe machine must answer `GET /up` before it is promoted; `fly.toml` checks it every\n30s after a 10s grace period.\n\n#{step6}## Troubleshooting\n\n- `fly logs` streams machine output.\n- `fly status` and `fly checks list` show health check state.\n- Scale with `fly scale count 1` (SQLite) or more machines behind the proxy.\n"
+    end
+
+    #: (String) -> String
+    def squarespace_dns_json(domain)
+      esc = Json.escape(domain)
+      "{\n  \"provider\": \"squarespace\",\n  \"domain\": \"#{esc}\",\n  \"records\": [\n    { \"type\": \"A\", \"host\": \"@\", \"fqdn\": \"#{esc}\", \"value\": \"<FLY_IPV4>\", \"ttl\": 3600 },\n    { \"type\": \"AAAA\", \"host\": \"@\", \"fqdn\": \"#{esc}\", \"value\": \"<FLY_IPV6>\", \"ttl\": 3600 },\n    { \"type\": \"CNAME\", \"host\": \"_acme-challenge\", \"fqdn\": \"_acme-challenge.#{esc}\", \"value\": \"<FLY_ACME_TARGET>\", \"ttl\": 3600 }\n  ]\n}\n"
+    end
+
+    #: (String, i64, String, String) -> String
+    def kamal_yml(app, port, domain, backend)
+      proxy_lines = if domain.empty?
+        ["proxy:", "  app_port: #{port}", "  healthcheck:", "    path: /up", "    interval: 5"]
+      else
+        ["proxy:", "  ssl: true", "  host: #{domain}", "  app_port: #{port}", "  healthcheck:", "    path: /up", "    interval: 5"]
+      end
+      clear_lines = ["    SOKURYU_ENV: production", "    PORT: \"#{port}\""]
+      clear_lines << "    DATABASE_PATH: \"/app/db/#{app}.sqlite3\"" if backend == "sqlite"
+      lines = [
+        "service: #{app}",
+        "image: <REGISTRY_USER>/#{app}",
+        "",
+        "servers:",
+        "  web:",
+        "    - <SERVER_IP>",
+        "",
+      ].concat(proxy_lines).concat([
+        "",
+        "registry:",
+        "  username: <REGISTRY_USER>",
+        "  password:",
+        "    - KAMAL_REGISTRY_PASSWORD",
+        "",
+        "env:",
+        "  clear:",
+      ]).concat(clear_lines).concat([
+        "  secret:",
+        "    - SOKURYU_MASTER_KEY",
+        "    - SECRET_KEY_BASE",
+        "",
+        "builder:",
+        "  arch: amd64",
+      ])
+      if backend == "sqlite"
+        lines << ""
+        lines << "volumes:"
+        lines << "  - \"#{app}_storage:/app/db\""
+      end
+      "#{lines.join("\n")}\n"
+    end
+
+    #: (String, i64, String, String) -> String
+    def kamal_runbook(app, port, domain, backend)
+      db_note = if backend == "sqlite"
+        "SQLite persists in the `#{app}_storage:/app/db` Docker volume; keep a single web host."
+      else
+        "Set `DATABASE_URL` in `.kamal/secrets` (or add it under `env.secret` in `config/deploy.yml`) for #{backend}."
+      end
+      tls_note = domain.empty? ? "Pass `--domain app.example.com` to enable `proxy.ssl: true` for kamal-proxy." : "TLS is configured for `#{domain}` via `kamal-proxy` (`ssl: true`, port `#{port}`)."
+      lines = [
+        "# Deploy `#{app}` with Kamal 2 (#{backend})",
+        "",
+        "Generated by `sokuryu generate deploy kamal`. Review placeholders before running `kamal setup`.",
+        "",
+        "## 1. Emit the production crate",
+        "",
+        "```sh",
+        "make build OUT=dist/app",
+        "```",
+        "",
+        "## 2. Configure host and secrets",
+        "",
+        "- Replace `<SERVER_IP>` and `<REGISTRY_USER>` in `config/deploy.yml`.",
+        "- Export `KAMAL_REGISTRY_PASSWORD`, `SOKURYU_MASTER_KEY`, and `SECRET_KEY_BASE` in `.kamal/secrets` (never commit real secrets).",
+        "- #{db_note}",
+        "- #{tls_note}",
+        "",
+        "## 3. Bootstrap and deploy",
+        "",
+        "```sh",
+        "kamal setup",
+        "kamal deploy",
+        "```",
+      ]
+      "#{lines.join("\n")}\n"
+    end
+  end
+end

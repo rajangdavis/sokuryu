@@ -1,0 +1,155 @@
+fragment dsl: :shared do
+  helper :auth_app_file, args: [:string], returns: :string do |root|
+    nested = Path.join(Path.join(root, "config"), "application.rbst")
+    Fs.is_file?(nested) ? nested : Path.join(root, "application.rbst")
+  end
+
+  helper :auth_add_use_dsl, args: [:string, :string], returns: :bool do |root, rel|
+    path = auth_app_file(root)
+    text = Fs.read!(path)
+    return false if text.include?(rel)
+    lines = text.lines
+    n = lines.length
+    anchor = (0...n).reduce(-1) { |acc, i|
+      t = (lines[i] || "").lstrip
+      (t.start_with?("schema ") || t.start_with?("migrations ") || t.start_with?("database ")) ? i : acc
+    }
+    at = if anchor >= 0
+      anchor + 1
+    else
+      do_idx = (0...n).find { |i| (lines[i] || "").include?(" do") }
+      do_idx.present? ? (do_idx || 0) + 1 : n
+    end
+    head = (0...at).map { |i| lines[i] || "" }
+    tail = (at...n).map { |i| lines[i] || "" }
+    updated = head.append("  use_dsl \"#{rel}\"").concat(tail).join("\n")
+    Fs.write!(path, "#{updated}\n")
+    true
+  end
+
+  helper :auth_redirect_uris, args: [], returns: :string_list do
+    raw_opt = Env.get("SOKURYU_OAUTH_REDIRECT_URIS")
+    if raw_opt.present?
+      items = (raw_opt || "").split(",").map { |s| s.strip }.reject { |s| s.empty? }
+      items.each do |item|
+        has_scheme = item.start_with?("http://") || item.start_with?("https://")
+        has_bad = item.include?("\"") || item.include?("\\") || item.include?("\n") || item.include?("\r") || item.include?(" ") || item.include?("\t")
+        if !has_scheme || has_bad
+          raise("invalid OAuth redirect_uri '#{item}'")
+        end
+      end
+      return items unless items.empty?
+    end
+    ["http://localhost:3000/oauth/callback", "https://app.example.com/oauth/callback"]
+  end
+
+  helper :auth_fragment_source, args: [], returns: :string do
+    lines = [
+      "fragment dsl: :auth do",
+      "  auth do",
+      "    kernel :auth, over: :direct",
+      "    principal :user, id: :i64, claims: [:email]",
+      "    scope :read, bit: 0",
+      "    scope :write, bit: 1",
+      "    scope :mcp, bit: 2",
+      "    role :viewer, scopes: [:read]",
+      "    role :editor, scopes: [:read, :write]",
+      "    role :mcp_client, scopes: [:read, :mcp]",
+      "    key_epoch current: 1, accept_previous: false, secret_env: \"SOKURYU_AUTH_SECRET\"",
+      "    token_ttl 3600",
+      "    rate_limit burst: 30, refill_per_sec: 10",
+      "    oauth2 resource: \"https://api.example.com\", issuer: \"https://auth.example.com\", pkce: :s256, authorize_path: \"/oauth/authorize\", token_path: \"/oauth/token\"",
+      "    stdio_auth mode: :bearer, env: \"SOKURYU_MCP_TOKEN\"",
+      "    audit :jsonl",
+      "  end",
+      "",
+      "  credentials path: \"config/credentials.yml.enc\", key_env: \"SOKURYU_MASTER_KEY\", key_file: \"config/master.key\"",
+      "  secret :session_pepper, env: \"SOKURYU_SESSION_PEPPER\"",
+      "  session cookie: :_sokuryu_session, encrypted: true, http_only: true, same_site: :lax",
+      "end",
+    ]
+    "#{lines.join("\n")}\n"
+  end
+
+  helper :auth_routes_source, args: [:string], returns: :string do |chain|
+    lines = [
+      "fragment dsl: :web do",
+      "  params :SessionParams do",
+      "    field :email, :string, in: :form",
+      "    field :password, :string, in: :form",
+      "  end",
+      "",
+      "  params :ConsentParams do",
+      "    field :client_id, :string, in: :query",
+      "    field :redirect_uri, :string, in: :query",
+      "    field :state, :string, in: :query, optional: true",
+      "  end",
+      "",
+      "  controller \"Session\" do",
+      "    def create",
+      "      return render json: { error: \"email is required\" }, status: :bad_request if params[:email].to_s.empty?",
+      "      return render json: { error: \"password is required\" }, status: :bad_request if params[:password].empty?",
+      "      expected = credentials.fetch(\"auth.password\")",
+      "      return render json: { error: \"invalid credentials\" }, status: :unauthorized unless Crypto.ct_eq(expected, params[:password])",
+      "      session[:user] = params[:email]",
+      "      render json: { ok: true, user: session[:user] }",
+      "    end",
+      "",
+      "    def destroy",
+      "      reset_session",
+      "      render json: { ok: true }",
+      "    end",
+      "  end",
+      "",
+      "  resource :session, only: [:create, :destroy]",
+      "",
+      "  get \"/oauth/consent\", params: :ConsentParams do",
+      "    return render json: { error: \"authentication_required\" }, status: :unauthorized if session[:user].to_s.empty?",
+      "    uri = params[:redirect_uri].to_s",
+      "    allowed = #{chain}",
+      "    return render json: { error: \"unauthorized_redirect_uri\" }, status: :bad_request unless allowed",
+      "    session[:oauth_redirect_uri] = uri",
+      "    render json: { ok: true, client_id: params[:client_id].to_s, redirect_uri: uri, state: params[:state].to_s }",
+      "  end",
+      "end",
+    ]
+    "#{lines.join("\n")}\n"
+  end
+
+  helper :auth_redirect_module_source, args: [:string_list], returns: :string do |uris|
+    entries = uris.map { |u| "    \"#{u}\"," }.join("\n")
+    lines = [
+      "#![allow(dead_code)]",
+      "",
+      "//! Generated OAuth redirect allowlist. Register these exact redirect URIs",
+      "//! with your OAuth clients; the consent route rejects anything else.",
+      "",
+      "pub const ALLOWED_OAUTH_REDIRECT_URIS: &[&str] = &[",
+      entries,
+      "];",
+      "",
+      "pub fn redirect_uri_allowed(uri: &str) -> bool {",
+      "    ALLOWED_OAUTH_REDIRECT_URIS.iter().any(|allowed| *allowed == uri)",
+      "}",
+    ]
+    "#{lines.join("\n")}\n"
+  end
+
+  helper :sokuryu_generate_authentication, args: [:string], returns: :string do |dir|
+    unless Fs.is_dir?(dir)
+      raise("#{dir} is not an application directory")
+    end
+    Fs.mkdir_p!(Path.join(dir, "config"))
+    Fs.mkdir_p!(Path.join(dir, "app"))
+    Fs.mkdir_p!(Path.join(dir, "rust"))
+    uris = auth_redirect_uris()
+    chain = uris.map { |u| "uri == \"#{u}\"" }.join(" || ")
+    Fs.write!(Path.join(Path.join(dir, "config"), "auth.rbst"), auth_fragment_source())
+    Fs.write!(Path.join(Path.join(dir, "app"), "auth_routes.rbst"), auth_routes_source(chain))
+    Fs.write!(Path.join(Path.join(dir, "rust"), "auth_redirect.rs"), auth_redirect_module_source(uris))
+    Fs.write!(Path.join(Path.join(dir, "config"), "oauth_redirect_uris.txt"), "#{uris.join("\n")}\n")
+    auth_add_use_dsl(dir, "config/auth.rbst")
+    auth_add_use_dsl(dir, "app/auth_routes.rbst")
+    "generated config/auth.rbst, app/auth_routes.rbst, rust/auth_redirect.rs, config/oauth_redirect_uris.txt\nallowed redirect_uri values: #{uris.join(", ")}\nset SOKURYU_AUTH_SECRET, SOKURYU_MASTER_KEY, SOKURYU_SESSION_PEPPER, and SOKURYU_MCP_TOKEN before running"
+  end
+end

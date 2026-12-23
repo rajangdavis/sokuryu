@@ -1,0 +1,29 @@
+use ipnet::IpNet;
+use scraper::{Html, Selector};
+use std::net::IpAddr;
+
+pub fn is_blocked_ip(host: &str) -> bool {
+    let Ok(ip) = host.parse::<IpAddr>() else { return false; };
+    let cidrs = ["10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::1/128"];
+    cidrs.iter().filter_map(|c| c.parse::<IpNet>().ok()).any(|net| net.contains(&ip))
+}
+
+pub fn extract(host: &str, html: &str) -> Result<super::LinkCard, String> {
+    if is_blocked_ip(host) {
+        return Err(format!("ssrf blocked host: {host}"));
+    }
+    let doc = Html::parse_document(html);
+    let title_sel = Selector::parse("title").map_err(|e| format!("{e:?}"))?;
+    let og_img_sel = Selector::parse("meta[property='og:image']").map_err(|e| format!("{e:?}"))?;
+    let title = doc
+        .select(&title_sel)
+        .next()
+        .map(|el| el.text().collect::<String>().trim().to_string())
+        .unwrap_or_default();
+    let image_url = doc
+        .select(&og_img_sel)
+        .next()
+        .and_then(|el| el.value().attr("content"))
+        .map(str::to_string);
+    Ok(super::LinkCard { title, image_url })
+}

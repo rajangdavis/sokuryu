@@ -1,0 +1,241 @@
+fragment dsl: :shared do
+  embed_file "skills/sokuryu-app/SKILL.md", as: :skill_sokuryu_app_md
+  embed_file "skills/sokuryu-packs/SKILL.md", as: :skill_sokuryu_packs_md
+  embed_file "skills/sokuryu-verify/SKILL.md", as: :skill_sokuryu_verify_md
+  embed_file "skills/port-rails/SKILL.md", as: :skill_port_rails_md
+  embed_file "skills/port-laravel/SKILL.md", as: :skill_port_laravel_md
+
+  helper :skill_doc, args: [:string], returns: :string do |name|
+    case name
+    when "sokuryu-app" then embed(:skill_sokuryu_app_md)
+    when "sokuryu-packs" then embed(:skill_sokuryu_packs_md)
+    when "sokuryu-verify" then embed(:skill_sokuryu_verify_md)
+    when "port-rails" then embed(:skill_port_rails_md)
+    when "port-laravel" then embed(:skill_port_laravel_md)
+    else ""
+    end
+  end
+
+  helper :skill_uri, args: [:string], returns: :string do |name|
+    "sokuryu://skills/#{name}"
+  end
+
+  helper :skill_description, args: [:string], returns: :string do |name|
+    case name
+    when "sokuryu-app" then "Sokuryu app layout, Data/Models, Views, unified HTTP+MCP Auth, and CLI commands."
+    when "sokuryu-packs" then "Sokuryu Packs modular architecture: exports, owns_tables, depends_on DAG, and HTTP+MCP boundaries."
+    when "sokuryu-verify" then "Verification loop: r2r check, tier0 tests, sokuryu test, locked builds, catalog, schema-check, emit-diff."
+    when "port-rails" then "Incremental guide for porting a Ruby on Rails 8 app to Sokuryu: routes, ActiveRecord, controllers, views, jobs, cable, auth, and Packwerk."
+    when "port-laravel" then "Incremental guide for porting a Laravel app to Sokuryu: routes, Eloquent, Blade, queues, scheduler, auth, policies, broadcasting, and packages."
+    else ""
+    end
+  end
+
+  helper :skills_resolve_pack, args: [:string], returns: :string_list do |pack|
+    norm = pack.strip.downcase
+    case norm
+    when "", "core" then ["sokuryu-app", "sokuryu-packs", "sokuryu-verify"]
+    when "porting" then ["port-rails", "port-laravel"]
+    when "all" then ["sokuryu-app", "sokuryu-packs", "sokuryu-verify", "port-rails", "port-laravel"]
+    else raise("unknown skill pack `#{norm}` (expected: core, porting, all)")
+    end
+  end
+
+  helper :skills_resolve_agents, args: [:string], returns: :string_list do |agent|
+    norm = agent.strip.downcase
+    case norm
+    when "all" then ["opencode", "cursor"]
+    when "opencode" then ["opencode"]
+    when "cursor" then ["cursor"]
+    else raise("unsupported agent `#{norm}` (expected opencode, cursor, or all)")
+    end
+  end
+
+  helper :skills_normalize_scope, args: [:string], returns: :string do |scope|
+    norm = scope.strip.downcase
+    case norm
+    when "", "project" then "project"
+    when "global" then "global"
+    else raise("unsupported scope `#{norm}` (expected project or global)")
+    end
+  end
+
+  helper :skills_resolve_home, args: [], returns: :string do
+    th = Env.get("SOKURYU_HOME") || ""
+    if !th.strip.empty?
+      th
+    else
+      hm = Env.get("HOME") || ""
+      if !hm.strip.empty?
+        hm
+      else
+        up = Env.get("USERPROFILE") || ""
+        if !up.strip.empty?
+          up
+        else
+          raise("cannot determine home directory (set SOKURYU_HOME or HOME)")
+        end
+      end
+    end
+  end
+
+  helper :skills_resolve_root, args: [:string, :string], returns: :string do |scope, dir|
+    if scope == "project"
+      dir.strip.empty? ? "." : dir.strip
+    else
+      skills_resolve_home()
+    end
+  end
+
+  helper :skills_agent_rel, args: [:string, :string], returns: :string do |agent, scope|
+    case agent
+    when "opencode" then scope == "global" ? ".config/opencode/skills" : ".opencode/skills"
+    when "cursor" then ".cursor/skills"
+    else ""
+    end
+  end
+
+  helper :skills_pad_right, args: [:string, :i64], returns: :string do |text, width|
+    pad = width - text.length
+    if pad > 0
+      (0...pad).reduce(text) { |acc, _i| "#{acc} " }
+    else
+      text
+    end
+  end
+
+  helper :skills_list, args: [:string, :string, :string, :string, :string], returns: :string do |format, pack, agent, scope, dir|
+    names = skills_resolve_pack(pack)
+    agents = skills_resolve_agents(agent)
+    norm_scope = skills_normalize_scope(scope)
+    root = skills_resolve_root(norm_scope, dir)
+    norm = format.strip.downcase
+    case norm
+    when "", "text"
+      rows = names.map { |name|
+        digest = Crypto.sha256_hex(skill_doc(name))
+        "#{skills_pad_right(name, 12)} #{skills_pad_right("0.1.0", 8)} #{skills_pad_right(skill_uri(name), 27)} #{digest}\n"
+      }.join("")
+      targets = agents.map { |ag|
+        base = Path.join(root, skills_agent_rel(ag, norm_scope))
+        "  #{skills_pad_right(ag, 9)} #{base}/<skill>/SKILL.md\n"
+      }.join("")
+      "NAME         VERSION  URI                         SHA256\n#{rows}\nTARGETS (#{norm_scope}):\n#{targets}"
+    when "json"
+      rows = names.map { |name|
+        digest = Crypto.sha256_hex(skill_doc(name))
+        targets = agents.map { |ag|
+          base = Path.join(root, skills_agent_rel(ag, norm_scope))
+          Json.str(Path.join(Path.join(base, name), "SKILL.md"))
+        }.join(", ")
+        "  {\"name\": #{Json.str(name)}, \"version\": \"0.1.0\", \"uri\": #{Json.str(skill_uri(name))}, \"sha256\": #{Json.str(digest)}, \"description\": #{Json.str(skill_description(name))}, \"targets\": [#{targets}]}"
+      }.join(",\n")
+      "[\n#{rows}\n]\n"
+    else
+      raise("unsupported format `#{norm}` (expected `text` or `json`)")
+    end
+  end
+
+  helper :skills_install, args: [:string, :string, :string, :bool, :bool, :string], returns: :string do |agent, scope, dir, force, dry_run, pack|
+    names = skills_resolve_pack(pack)
+    agents = skills_resolve_agents(agent)
+    norm_scope = skills_normalize_scope(scope)
+    root = skills_resolve_root(norm_scope, dir)
+    unless force
+      agents.each do |ag|
+        base = Path.join(root, skills_agent_rel(ag, norm_scope))
+        names.each do |name|
+          skill_path = Path.join(Path.join(base, name), "SKILL.md")
+          if Fs.exists?(skill_path)
+            actual = Crypto.sha256_hex(Fs.read!(skill_path))
+            expected = Crypto.sha256_hex(skill_doc(name))
+            if actual != expected
+              raise("refusing to overwrite modified skill `#{skill_path}` (re-run with --force)")
+            end
+          end
+        end
+      end
+    end
+    unless dry_run
+      agents.each do |ag|
+        base = Path.join(root, skills_agent_rel(ag, norm_scope))
+        names.each do |name|
+          target_dir = Path.join(base, name)
+          content = skill_doc(name)
+          digest = Crypto.sha256_hex(content)
+          Fs.mkdir_p!(target_dir)
+          Fs.write!(Path.join(target_dir, "SKILL.md"), content)
+          Fs.write!(Path.join(target_dir, ".sokuryu-skill.sha256"), "#{digest}  SKILL.md\n")
+        end
+      end
+    end
+    verb = dry_run ? "dry-run" : "installed"
+    agents.map { |ag|
+      base = Path.join(root, skills_agent_rel(ag, norm_scope))
+      names.map { |name|
+        skill_path = Path.join(Path.join(base, name), "SKILL.md")
+        digest = Crypto.sha256_hex(skill_doc(name))
+        short_digest = digest[0, 12] || digest
+        "#{verb} [#{ag}] #{name} v0.1.0 -> #{skill_path} (#{short_digest})\n"
+      }.join("")
+    }.join("")
+  end
+
+  helper :skills_verify_one, args: [:string, :string, :string], returns: :string do |ag, base, name|
+    target_dir = Path.join(base, name)
+    skill_path = Path.join(target_dir, "SKILL.md")
+    manifest_path = Path.join(target_dir, ".sokuryu-skill.sha256")
+    expected = Crypto.sha256_hex(skill_doc(name))
+    expected_short = expected[0, 12] || expected
+    read_res = Fs.read(skill_path)
+    unless read_res.ok?
+      return "ERR|MISSING: #{skill_path}"
+    end
+    actual = Crypto.sha256_hex(read_res.unwrap_or(""))
+    if actual != expected
+      actual_short = actual[0, 12] || actual
+      return "ERR|DRIFT: #{skill_path} (expected #{expected_short}, found #{actual_short})"
+    end
+    m_res = Fs.read(manifest_path)
+    m_first = m_res.ok? ? (m_res.unwrap_or("").split.first || "") : ""
+    if m_first != expected
+      return "ERR|MANIFEST_DRIFT: #{manifest_path}"
+    end
+    "OK|OK [#{ag}] #{skill_path} (#{expected_short})\n"
+  end
+
+  helper :skills_verify, args: [:string, :string, :string, :string], returns: :string do |agent, scope, dir, pack|
+    names = skills_resolve_pack(pack)
+    agents = skills_resolve_agents(agent)
+    norm_scope = skills_normalize_scope(scope)
+    root = skills_resolve_root(norm_scope, dir)
+    empty_list = "".split
+    results = agents.reduce(empty_list) { |acc, ag|
+      base = Path.join(root, skills_agent_rel(ag, norm_scope))
+      row_list = names.map { |name| skills_verify_one(ag, base, name) }
+      acc.concat(row_list)
+    }
+    errs = results.select { |r| r.start_with?("ERR|") }.map { |r| r[4, r.length] || "" }
+    unless errs.empty?
+      raise("skill verification failed (#{errs.length} issue(s)):\n#{errs.join("\n")}")
+    end
+    oks = results.select { |r| r.start_with?("OK|") }.map { |r| r[3, r.length] || "" }
+    "#{oks.join("")}verified #{oks.length} Sokuryu skill file(s) (v0.1.0)\n"
+  end
+
+  helper :sokuryu_skills_cli, args: [:string, :string, :bool, :bool, :string, :bool, :bool, :string, :string], returns: :string do |action, agent, project, global, dir, force, dry_run, format, pack|
+    scope = if project
+      "project"
+    elsif global
+      "global"
+    else
+      "project"
+    end
+    case action
+    when "install" then skills_install(agent, scope, dir, force, dry_run, pack)
+    when "list" then skills_list(format, pack, agent, scope, dir)
+    when "verify" then skills_verify(agent, scope, dir, pack)
+    else raise("unknown skills action '#{action}' (expected install, list, or verify)")
+    end
+  end
+end
