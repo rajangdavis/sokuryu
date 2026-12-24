@@ -4,12 +4,15 @@ fragment dsl: :shared do
   helper :cmd_find_app, args: [:string], returns: :string do |root|
     nested = Path.join(Path.join(root, "config"), "application.rbst")
     direct = Path.join(root, "application.rbst")
+    minimal = Path.join(root, "app.rbst")
     if Fs.is_file?(nested)
       nested
     elsif Fs.is_file?(direct)
       direct
+    elsif Fs.is_file?(minimal)
+      minimal
     else
-      raise("no config/application.rbst under #{root}")
+      raise("no config/application.rbst, application.rbst, or app.rbst under #{root}")
     end
   end
 

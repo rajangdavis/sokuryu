@@ -191,6 +191,75 @@ fragment dsl: :shared do
     end
   end
 
+  helper :sokuryu_new_minimal_app, args: [:string, :bool], returns: :string do |app, pure|
+    lines = ["application \"#{app}\", version: \"0.1.0\" do"]
+    lines << "  set :rust, :none" if pure
+    lines.concat([
+      "  set :port, 3000",
+      "",
+      "  get \"/up\" do",
+      "    render plain: \"ok\", status: :ok",
+      "  end",
+      "",
+      "  get \"/\" do",
+      "    render plain: \"hello from #{app}\", status: :ok",
+      "  end",
+      "end",
+      ""
+    ]).join("\n")
+  end
+
+  helper :sokuryu_new_minimal_makefile, args: [], returns: :string do
+    [
+      "# Minimal Sokuryu application. Requires the r2r compiler on PATH (R2R_BIN overrides).",
+      "SOKURYU_BIN ?= sokuryu",
+      "R2R_BIN ?= r2r",
+      "APP ?= app.rbst",
+      "OUT ?= build/app",
+      "",
+      ".PHONY: check dev build server clean",
+      "",
+      "check:",
+      "\tR2R_BIN=$(R2R_BIN) $(SOKURYU_BIN) check --app $(APP)",
+      "",
+      "dev:",
+      "\tR2R_BIN=$(R2R_BIN) $(SOKURYU_BIN) dev --app $(APP)",
+      "",
+      "build:",
+      "\tR2R_BIN=$(R2R_BIN) $(SOKURYU_BIN) build --app $(APP) -o $(OUT)",
+      "",
+      "server:",
+      "\tR2R_BIN=$(R2R_BIN) $(SOKURYU_BIN) server --app $(APP) -o $(OUT)",
+      "",
+      "clean:",
+      "\trm -rf build",
+      ""
+    ].join("\n")
+  end
+
+  helper :sokuryu_new_minimal, args: [:string, :string, :bool, :bool], returns: :string do |name, dir, icm, pure|
+    raise("application name must start with a lowercase ASCII letter") if name.empty? || !GenHelpers.lower?(name[0, 1] || "")
+    raise("application name may contain only lowercase letters, digits, and underscores") unless name.chars.all? { |c| GenHelpers.lower?(c) || GenHelpers.digit?(c) || c == "_" }
+    app = name
+    root = Path.join(dir, app)
+    raise("#{root} already exists") if Fs.exists?(root)
+    GenHelpers.write_file(Path.join(root, "app.rbst"), sokuryu_new_minimal_app(app, pure))
+    GenHelpers.write_file(Path.join(root, "Makefile"), sokuryu_new_minimal_makefile())
+    GenHelpers.write_file(Path.join(root, ".gitignore"), "/build\n/target\n")
+    base_note = "created minimal Sokuryu application #{root}#{pure ? " (pure)" : ""}"
+    if icm
+      bin = Env.get_or("R2R_BIN", "r2r")
+      app_path = Path.join(root, "app.rbst")
+      cat = Proc.run(bin, ["inspect", "--catalog", "--format", "json", "#{app_path}"]).map { |out|
+        out.ok? ? "# ICM workspace catalog\n\n#{out.stdout.strip}\n" : "# ICM workspace catalog\n\n#{out.stderr.strip}\n"
+      }.unwrap_or_else { |e| "# ICM workspace catalog\n\nCould not run '#{bin}': #{e}\n" }
+      GenHelpers.write_file(Path.join(root, "ICM.md"), cat)
+      "#{base_note}; wrote ICM.md"
+    else
+      base_note
+    end
+  end
+
   helper :sokuryu_new, args: [:string, :string, :string, :bool], returns: :string do |name, dir, db, icm|
     sokuryu_new_with_opts(name, dir, db, icm, false)
   end

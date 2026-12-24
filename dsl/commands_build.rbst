@@ -12,12 +12,15 @@ fragment dsl: :shared do
     comp = Path.join(root, "compose.rbst")
     nested = Path.join(Path.join(root, "config"), "application.rbst")
     direct = Path.join(root, "application.rbst")
+    minimal = Path.join(root, "app.rbst")
     if Fs.is_file?(comp)
       comp
     elsif Fs.is_file?(nested)
       nested
     elsif Fs.is_file?(direct)
       direct
+    elsif Fs.is_file?(minimal)
+      minimal
     else
       nil
     end
@@ -30,7 +33,7 @@ fragment dsl: :shared do
     elsif !app_override.strip.empty?
       raise("entry file not found: #{app_override}")
     else
-      raise("no compose.rbst, config/application.rbst, or application.rbst under #{root}")
+      raise("no compose.rbst, config/application.rbst, application.rbst, or app.rbst under #{root}")
     end
   end
 
@@ -181,6 +184,16 @@ fragment dsl: :shared do
     single_dir = Path.join(tmp, "single_law")
     raise("single entry") unless cmd_find_entry(single_dir, "") == Path.join(Path.join(single_dir, "config"), "application.rbst")
     raise("missing override should be nil") unless cmd_probe_entry(single_dir, "no_such.rbst").nil?
+
+    sokuryu_new_minimal("min_law", tmp, false, false)
+    min_dir = Path.join(tmp, "min_law")
+    min_app = Path.join(min_dir, "app.rbst")
+    raise("minimal app.rbst missing") unless Fs.is_file?(min_app)
+    raise("minimal should not create db/schema.rbst") if Fs.exists?(Path.join(Path.join(min_dir, "db"), "schema.rbst"))
+    raise("minimal entry discovery") unless cmd_find_entry(min_dir, "") == min_app
+    raise("minimal app discovery") unless cmd_find_app(min_dir) == min_app
+    min_routes = sokuryu_routes(min_dir, "text")
+    raise("minimal routes missing /up: #{min_routes}") unless min_routes.include?("/up")
 
     comp_dir = Path.join(tmp, "compose_law")
     Fs.mkdir_p!(Path.join(comp_dir, "config"))

@@ -31,6 +31,7 @@ cli "sokuryu", version: "0.1.0", about: "Sokuryu: native r2r application framewo
     arg :name, :string, help: "application name (snake_case)"
     option :dir, :string, default: ".", help: "parent directory"
     option :db, :string, default: "sqlite", enum: %w[sqlite mysql postgres], help: "database backend"
+    flag :minimal, help: "create a minimal single-file app (app.rbst, no database)"
     flag :icm, help: "also write an ICM workspace catalog"
     flag :pure, help: "enforce strict zero-Rust audit mode (set :rust, :none)"
   end
@@ -215,8 +216,12 @@ cli "sokuryu", version: "0.1.0", about: "Sokuryu: native r2r application framewo
   end
 
   command :new, args: :NewArgs, about: "Create a new Sokuryu application" do
-    run do |name, dir, db, icm, pure|
-      sokuryu_new_with_opts(name, dir, db, icm, pure)
+    run do |name, dir, db, minimal, icm, pure|
+      if minimal
+        sokuryu_new_minimal(name, dir, icm, pure)
+      else
+        sokuryu_new_with_opts(name, dir, db, icm, pure)
+      end
     end
   end
 

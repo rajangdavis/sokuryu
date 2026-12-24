@@ -56,7 +56,7 @@ querying in `sokuryu console`, and deploying to Fly.io.
 
 | Command | Purpose |
 | --- | --- |
-| `sokuryu new <name> [--dir <path>] [--db sqlite\|mysql\|postgres] [--pure] [--icm]` | Create a new application. `--pure` enables the strict zero-Rust audit switch (`set :rust, :none`); `--icm` writes a workspace catalog from `r2r inspect --catalog`. |
+| `sokuryu new <name> [--dir <path>] [--db sqlite\|mysql\|postgres] [--minimal] [--pure] [--icm]` | Create a new application. `--minimal` scaffolds a single-file `app.rbst` app with no database; `--pure` enables the strict zero-Rust audit switch (`set :rust, :none`); `--icm` writes a workspace catalog from `r2r inspect --catalog`. |
 | `sokuryu generate <kind> <name> [fields...] [--dir <path>]` | Generate a model, controller, scaffold, migration, authentication, job, mailer, pack, or binding. |
 | `sokuryu routes [--dir <path>] [--format text\|json]` | List the routes declared by an application and its `use_dsl` fragments. |
 | `sokuryu integrations [--dir <path>] [--format text\|json] [--status all\|verified\|roadmap]` | List verified and roadmap opt-in Rust bindings (alias `bindings`). |
